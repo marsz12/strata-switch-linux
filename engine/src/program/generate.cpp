@@ -25583,6 +25583,25 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        // Exit flush: a graceful stop (QUIT / stdin closed) writes the parked conversations the SSD tier does
+        // not hold yet -- the live session and any idle batch slot parked first -- bounded so the stop stays
+        // inside the server's quit wait (control waits 20 s).  Only pressure wrote them before; an unload for
+        // another program used to lose whatever still lived in RAM.
+        if (spill.enabled()) {
+            park_current(0);
+            if (batch_on())
+                for (size_t b = 0; b < bs.size(); ++b) park_slot((int) b);
+            const auto flush_t0 = Clock::now();
+            size_t flushed = 0;
+            for (const auto& image : conversations.entries()) {
+                if (std::chrono::duration<double>(Clock::now() - flush_t0).count() >= 12.0) break;
+                if (spill_put(image, "exit flush")) ++flushed;
+            }
+            if (flushed)
+                std::fprintf(stderr, "strata serve: conversation cache: %zu parked conversation%s written to the SSD tier at exit in %.1f s\n",
+                             flushed, flushed == 1 ? "" : "s",
+                             std::chrono::duration<double>(Clock::now() - flush_t0).count());
+        }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope

@@ -328,6 +328,8 @@ public:
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
     size_t size() const { return entries_.size(); }
+    // Every parked conversation, least recently active first (the exit flush writes them to the SSD tier).
+    const std::deque<SavedConversation>& entries() const { return entries_; }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
