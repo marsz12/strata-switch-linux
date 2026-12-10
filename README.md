@@ -1,6 +1,8 @@
 <!-- strata-switch local addition BEGIN (keep this block when syncing with upstream) -->
 ## strata-switch — Strata + ComfyUI + multi-agents on one GPU
 
+**LLM & Video maker! Strata + ComfyUI + multi-agents on 1 GPU / NVIDIA**
+
 This fork adds **strata-switch** (`strata-switch/`): a single-GPU stack that runs a local
 Strata model, ComfyUI image/video generation and many agent chats at once on one
 consumer GPU (developed and operated on an RTX 3060 12 GB host with 64 GB RAM).
@@ -11,6 +13,12 @@ consumer GPU (developed and operated on an RTX 3060 12 GB host with 64 GB RAM).
   patch in this fork writes parked conversations to the SSD spill tier on unload),
   light graphs resize the expert cache instead. Conversation KV is held by the engine
   conversation-cache (RAM parking + SSD spill).
+- **Video input is included in relay** — `video_url` / `input_video` / `video`
+  content parts are decoded by ffmpeg on the relay side into JPEG frames (default:
+  fps 2.0, at most 120 frames ≈ the first 60 s, 360 px long side, automatic
+  black-bar crop) and handed to the model as image parts labelled `<t seconds>`.
+  Relay only decodes to frames; it never re-encodes video. Tune it in the `video`
+  block of `relay-sy.json` (see Setup).
 - **switch (`:8081`)** — supervisor and dashboard. Starts serve/relay/ComfyUI as child
   processes, applies ready Strata launch presets (no tuning step), and passes switch
   launch options to serve as `user_args`: batch sizing, conversation-cache budget
@@ -43,6 +51,22 @@ q4-family presets only).
    `http://127.0.0.1:8081`. Apply/resume presets from the dashboard card — switching
    presets inside the Strata GUI does not reach the supervisor component.
 4. Runtime logs (`*.log`, `*.err`, `*.pid`) are created on first run and gitignored.
+
+### Setup: video input
+
+1. Install ffmpeg/ffprobe where relay runs (a static build in `~/.local/bin/` is
+   what the dev host uses) and confirm both binaries execute.
+2. In `strata-switch/relay-sy/relay-sy.json`, block `video`: set `ffmpeg` and
+   `ffprobe` to those paths (defaults: `~/.local/bin/ffmpeg`, `~/.local/bin/ffprobe`).
+   Tunables with their defaults: `fps` 2.0, `max_frames` 120, `max_side` 360,
+   `quality` 3 (JPEG), `max_mb` 200, `encode_s` 300, `cache` 16, `crop` true
+   (cropdetect over the first 60 s).
+3. Restart relay after changing the config (dashboard restart, or
+   `POST :8081/api/restart?id=relay`).
+4. Send video as ordinary chat content parts — `video_url`, `input_video` or a
+   `video` block (data URL, http(s) URL or a server-local path). Relay samples
+   only the first ~60 s per request; for longer videos, read them in ~60 s chunks
+   with several requests instead of sending the whole file at once.
 
 ### Workflow graphs are beta
 
