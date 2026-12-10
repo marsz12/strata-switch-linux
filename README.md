@@ -1,3 +1,59 @@
+<!-- strata-switch local addition BEGIN (keep this block when syncing with upstream) -->
+## strata-switch — Strata + ComfyUI + multi-agents on one GPU
+
+This fork adds **strata-switch** (`strata-switch/`): a single-GPU stack that runs a local
+Strata model, ComfyUI image/video generation and many agent chats at once on one
+consumer GPU (developed and operated on an RTX 3060 12 GB host with 64 GB RAM).
+
+- **relay-sy (`:8080`)** — OpenAI-compatible entry point for all agents. Admission is an
+  engine-slot semaphore (no queue, no priorities, no agent tags); GPU arbitration
+  between chat and renders: `heavy_task` graphs fully unload the engine (the exit-flush
+  patch in this fork writes parked conversations to the SSD spill tier on unload),
+  light graphs resize the expert cache instead. Conversation KV is held by the engine
+  conversation-cache (RAM parking + SSD spill).
+- **switch (`:8081`)** — supervisor and dashboard. Starts serve/relay/ComfyUI as child
+  processes, applies ready Strata launch presets (no tuning step), and passes switch
+  launch options to serve as `user_args`: batch sizing, conversation-cache budget
+  (fixed MiB, or a percent token such as `"70%"` of free RAM resolved at launch) and
+  the SSD spill tier. Memory monitoring is passive (dashboard only).
+- **strata serve (`:8082`)** — started by the supervisor from a native preset
+  run-config (see Setup).
+- **ComfyUI (`:8188`)** — started on demand through the supervisor when a workflow
+  render arrives.
+
+### Build the engine first
+
+**The Strata engine must be compiled from this repo** — no prebuilt binary is shipped.
+Build on Linux with CUDA into `build-main/` (the dev host builds with
+`-DSTRATA_GEOMETRY=q4_lite`, required for its Qwen4-35B-A3B geometry; the default
+geometry rejects that model). Then point `rules.strata_engine_binary` in
+`strata-switch/switch.json` at the built binary (the override is applied to
+q4-family presets only).
+
+### Setup: a preset on port 8082 for relay
+
+1. Create a Strata launch preset for your model (Strata launcher/GUI): this preset is
+   what switch applies. It must serve on **port 8082** — switch starts serve with
+   `--port 8082` from the preset run-config, and relay proxies to `127.0.0.1:8082`.
+   A 256K-context preset with `--parallel 2` (where the model supports it) is the
+   tested shape.
+2. Check the paths in `strata-switch/switch.json` and
+   `strata-switch/relay-sy/relay-sy.json` (they use `~/...`, no hardcoded home).
+3. Run `strata-switch/start-all.sh` (cron keeper + supervisor). Dashboard:
+   `http://127.0.0.1:8081`. Apply/resume presets from the dashboard card — switching
+   presets inside the Strata GUI does not reach the supervisor component.
+4. Runtime logs (`*.log`, `*.err`, `*.pid`) are created on first run and gitignored.
+
+### Workflow graphs are beta
+
+The workflow (`wf`) path is **beta and raw**: working ComfyUI graphs are continuously
+built and revised on the deployment host (by the wf-manager bot) and are **not shipped
+in this repo** — `relay-sy/data/workflows/` is gitignored and server-only. Expect
+graph schemas (`GET /wf`) to change without notice. Register your own graphs with
+`POST /wf/register`; mark a graph `"heavy_task": true` when its render needs the
+engine fully unloaded.
+
+<!-- strata-switch local addition END -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
