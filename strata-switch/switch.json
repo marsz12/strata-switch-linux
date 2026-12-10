@@ -130,7 +130,7 @@
       ],
       "IQ3_S 256K": [
         "--conversation-cache-mib",
-        "1024",
+        "70%",
         "--conversation-cache-slots",
         "8",
         "--conversation-spill-dir",

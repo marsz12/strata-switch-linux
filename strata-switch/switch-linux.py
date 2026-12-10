@@ -1014,6 +1014,24 @@ def _strata_stop_engine(why=""):
 STRATA_PRESETS_DIR = os.path.expanduser("~/.config/strata/launch-presets")
 
 
+def _cache_mib_from_pct(pct):
+    """Percent cache budget (e.g. token "70%"): pct of MemAvailable now, capped at
+    25% of total RAM (the serve autosize safety cap) and 128 GiB. The engine park
+    gate (--conversation-cache-min-free-mib) still refuses parks below its floor."""
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                info[k.strip()] = int(rest.split()[0])  # KiB
+        total_mib = info["MemTotal"] / 1024.0
+        free_mib = info["MemAvailable"] / 1024.0
+    except Exception:
+        return 8192
+    mib = int(min(free_mib * pct / 100.0, total_mib * 0.25, 131072))
+    return max(256, mib - mib % 256)
+
+
 def _strata_apply_overlays(profile, preset_name=None):
     # Switch launch options -> cfg user_args (native serve overlay); preset args untouched.
     # Per preset: rules.strata_launch_args_by_preset[name] — the full option list for that preset.
@@ -1060,6 +1078,14 @@ def _strata_apply_overlays(profile, preset_name=None):
         cur_exe = str(cfg.get("exe") or "")
         if exe_bin and os.path.isfile(exe_bin) and ("q4" in cur_exe or cur_exe == exe_bin):
             cfg["exe"] = exe_bin
+        # Percent token for --conversation-cache-mib (e.g. "70%") -> MiB at launch time.
+        for _i, _tok in enumerate(overlay[:-1]):
+            if _tok == "--conversation-cache-mib" and overlay[_i + 1].endswith("%"):
+                try:
+                    _pct = float(overlay[_i + 1][:-1])
+                except ValueError:
+                    continue
+                overlay[_i + 1] = str(_cache_mib_from_pct(_pct))
         if overlay:
             cfg["user_args"] = overlay
         else:
