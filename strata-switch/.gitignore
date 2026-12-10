@@ -1,0 +1,12 @@
+*.log
+*.pid
+__pycache__/
+_kv_events.log
+_kv_stats.json
+relay-sy/data/queue_state.json
+switch.out.log
+
+# runtime logs/errors (created on first run, never committed)
+*.err
+# workflow graphs are project content kept only on the server
+relay-sy/data/workflows/

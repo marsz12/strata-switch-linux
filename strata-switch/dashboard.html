@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StrataSwitch — monitor</title>
+<style>
+/* Strata design tokens (Gainsty, dark) — taken from serve web/tokens.css */
+:root{
+  --bg:#0e1113; --surface:#161a1d; --surface2:#1d2226;
+  --line:#2a3036; --line-soft:#22272c;
+  --ink:#eef1f3; --ink-soft:#c7cdd3; --ink-muted:#8e979f;
+  --accent:#34d399; --accent-ink:#052e20; --accent-tint:rgba(52,211,153,.12); --accent-text:#4ade80;
+  --info:#3aa9ff;  --info-tint:rgba(58,169,255,.12);  --info-text:#7cc4ff;
+  --warn:#f5b53d;  --warn-tint:rgba(245,181,61,.12);  --warn-text:#f8c96a;
+  --danger:#ff5a6e;--danger-tint:rgba(255,90,110,.12);--danger-text:#ff8a98;
+  --purple:#c26bf0; --purple-tint:rgba(194,107,240,.12); --purple-text:#d9a5f5;
+  --font:"Outfit",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace;
+  --r-sm:8px; --r-md:14px; --r-pill:9999px;
+  --ease:cubic-bezier(.2,.7,.2,1); --dur:160ms;
+  color-scheme:dark;
+}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--font);font-size:14px;line-height:1.55;
+  min-height:100vh;padding:0 24px 40px}
+a{color:var(--info-text)}
+
+/* ── header ─────────────────────────────────────────────── */
+header{display:flex;align-items:center;gap:14px;padding:22px 2px 20px;flex-wrap:wrap}
+.logo{font-size:22px;font-weight:800;letter-spacing:-.02em}
+.logo b{color:var(--accent-text)}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:4px 12px;border-radius:var(--r-pill);
+  background:var(--surface2);border:1px solid var(--line);color:var(--ink-soft);font-size:12.5px;font-weight:500}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:var(--ink-muted)}
+.pill.ok   {background:var(--accent-tint);border-color:transparent;color:var(--accent-text)} .pill.ok .dot{background:var(--accent)}
+.pill.warn {background:var(--warn-tint); border-color:transparent;color:var(--warn-text)}  .pill.warn .dot{background:var(--warn)}
+.pill.danger{background:var(--danger-tint);border-color:transparent;color:var(--danger-text)}.pill.danger .dot{background:var(--danger)}
+.pill.info {background:var(--info-tint); border-color:transparent;color:var(--info-text)}  .pill.info .dot{background:var(--info)}
+.pill.purp {background:var(--purple-tint);border-color:transparent;color:var(--purple-text)} .pill.purp .dot{background:var(--purple)}
+.spacer{flex:1}
+.pulse .dot{animation:pulse 1.6s var(--ease) infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.pulse .dot{animation:none}}
+
+/* ── grids ─────────────────────────────────────────────── */
+.grid{display:grid;gap:16px}
+.gauges{grid-template-columns:repeat(5,minmax(0,1fr))}
+.comps{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+@media (max-width:1400px){.gauges{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:900px){.gauges{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+@media (max-width:640px){.gauges{grid-template-columns:minmax(0,1fr)}}
+section.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:18px 20px;min-width:0}
+h2{font-size:13px;font-weight:600;color:var(--ink-muted);text-transform:uppercase;letter-spacing:.06em;
+  display:flex;align-items:center;gap:8px;margin-bottom:12px}
+h2 svg{width:15px;height:15px;stroke:var(--ink-muted);fill:none;stroke-width:1.8}
+
+/* ── sensor cards ─────────────────────────────────── */
+.stat{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.stat .big{font-size:32px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.stat .unit{color:var(--ink-muted);font-size:14px}
+.sub{color:var(--ink-muted);font-size:12.5px;margin-top:2px;font-variant-numeric:tabular-nums}
+.bar{height:6px;border-radius:3px;background:var(--surface2);margin:12px 0 8px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:3px;background:var(--accent);
+  transition:width .5s var(--ease),background var(--dur) var(--ease)}
+.bar i.warn{background:var(--warn)} .bar i.danger{background:var(--danger)}
+.bar i.purple{background:#7c3aed} .bar i.info{background:var(--info)} .bar i.hot{background:var(--warn)}
+.bar i.blue{background:#1d4ed8} .bar i.violet{background:#c084fc}
+/* Task-Manager-style chart: grid, corner scale, series pinned to the right edge */
+/* KV circle: slot segments */
+.kvwrap{display:flex;align-items:flex-start;gap:10px;margin-top:10px}
+.kvdonut{width:104px;height:104px;flex:0 0 104px;border-radius:50%;position:relative;
+  background:conic-gradient(var(--surface2) 0 100%);
+  -webkit-mask:radial-gradient(circle,transparent 0 19px,#000 19.5px 100%);
+  mask:radial-gradient(circle,transparent 0 19px,#000 19.5px 100%)}
+.kvlcol{flex:1;min-width:0}
+.kvlane .sw{width:8px;height:8px;border-radius:2px;flex:0 0 8px;background:var(--surface2);border:1px solid var(--line)}
+.kvlane .row.orphan{color:var(--ink-muted)}
+.kvlane .pol.orphan{background:var(--surface2);color:var(--ink-muted)}
+.kvlane .cnt{font-size:9.5px;color:var(--ink-muted);flex:0 0 auto;padding:0 5px;border-radius:var(--r-pill);background:var(--surface2)}
+.kvnote{font-size:11px;color:var(--warn-text);margin-top:6px;display:none}
+.kvnote.on{display:block}
+.kvnote.info{color:var(--ink-muted)}
+/* lanes (chats with a KV policy) */
+.kvlhead{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:12px;
+  padding:0 5px;font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:var(--ink-muted)}
+.kvlane{font-size:12px;line-height:1.5;margin-top:2px}
+.kvlane .row{display:flex;align-items:center;gap:7px;padding:2px 5px;border-radius:6px;color:var(--ink-soft)}
+.kvlane .row.active{background:var(--accent-tint);color:var(--ink);font-weight:600}
+.kvlane .kvdel{margin-left:2px;border:0;background:transparent;color:var(--ink-muted);cursor:pointer;font-size:13px;line-height:1;padding:0 3px;border-radius:4px}
+.kvlane .kvdel:hover{background:rgba(220,60,60,.12);color:#d33}
+.kvlane .pol{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;
+  padding:1px 6px;border-radius:var(--r-pill);background:var(--surface2);color:var(--ink-muted);flex:0 0 auto}
+.kvlane .pol.keep{background:var(--accent-tint);color:var(--accent-text)}
+.kvlane .um{font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--warn-text);background:rgba(220,160,60,.14);padding:1px 5px;border-radius:var(--r-pill);flex:0 0 auto}
+.kvlane .pol.sub{background:var(--purple-tint);color:var(--purple-text)}
+.kvlane .pol.compress{background:var(--info-tint);color:var(--info-text)}
+.kvlane .pol.drop{background:var(--surface2);color:var(--ink-muted)}
+.kvlane .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kvlane .sz{font-variant-numeric:tabular-nums;color:var(--ink-muted);flex:0 0 auto}
+.kvlane .idle{font-size:10px;color:var(--ink-muted);flex:0 0 46px;text-align:right;font-variant-numeric:tabular-nums}
+.kvlane .more{font-size:10.5px;color:var(--ink-muted);padding:2px 5px}
+canvas.tm{width:100%;height:150px;display:block;background:var(--bg);
+  border:1px solid var(--line-soft);border-radius:var(--r-sm)}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;min-height:22px}
+.tag{font-size:11px;font-weight:600;padding:2px 9px;border-radius:var(--r-pill);
+  background:var(--warn-tint);color:var(--warn-text)}
+.tag.hard{background:var(--danger-tint);color:var(--danger-text)}
+
+/* ── components ────────────────────────────────────────── */
+.comp-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.comp-name{font-size:16px;font-weight:700}
+.comp-desc{color:var(--ink-muted);font-size:12.5px}
+.meta{display:grid;grid-template-columns:repeat(4,auto);gap:4px 18px;margin:14px 0;
+  font-size:12px;color:var(--ink-muted);font-variant-numeric:tabular-nums}
+.meta b{color:var(--ink-soft);font-weight:600;display:block}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--line-soft);padding-top:14px}
+button{font-family:var(--font);font-size:13px;font-weight:600;padding:7px 16px;border-radius:var(--r-sm);
+  border:1px solid var(--line);background:var(--surface2);color:var(--ink-soft);cursor:pointer;
+  transition:background var(--dur) var(--ease),border-color var(--dur) var(--ease),transform var(--dur) var(--ease)}
+button:hover{background:#252b30;border-color:#3a424a}
+button:active{transform:scale(.97)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+button.primary:hover{background:#4ade80}
+button.danger-o{color:var(--danger-text)}
+button.danger-o:hover{border-color:var(--danger)}
+button:disabled{opacity:.4;cursor:default;transform:none}
+.switch{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-muted);cursor:pointer;user-select:none}
+.switch input{display:none}
+.knob{width:32px;height:18px;border-radius:9px;background:var(--surface2);border:1px solid var(--line);position:relative;transition:background var(--dur)}
+.knob::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--ink-muted);transition:transform var(--dur) var(--ease),background var(--dur)}
+.switch input:checked+.knob{background:var(--accent-tint);border-color:var(--accent)}
+.switch input:checked+.knob::after{transform:translateX(14px);background:var(--accent)}
+.switch.on{color:var(--accent-text)}
+.stackbar{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+
+/* ── journal ────────────────────────────────────────────── */
+.jtools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.jtools select,.jtools input[type=text]{font-family:var(--font);font-size:12.5px;background:var(--surface2);
+  border:1px solid var(--line);border-radius:var(--r-sm);color:var(--ink-soft);padding:6px 10px;outline:none}
+.jtools input[type=text]{flex:1;min-width:180px}
+.jtools select:focus,.jtools input[type=text]:focus{border-color:var(--info)}
+.jtools .cnt{font-size:12px;color:var(--ink-muted);font-variant-numeric:tabular-nums}
+.log{font-family:var(--mono);font-size:12px;line-height:1.7;max-height:420px;overflow-y:auto;
+  background:var(--bg);border:1px solid var(--line-soft);border-radius:var(--r-sm);padding:10px 14px}
+.log div{white-space:pre-wrap;word-break:break-word;color:var(--ink-muted)}
+.log .t{color:#5c666e}
+.log .sw{color:var(--ink-soft)} .log .memw{color:var(--warn-text)}
+.log .err{color:var(--danger-text)} .log .ok{color:var(--accent-text)}
+.log .rel{color:var(--info-text)}
+footer{margin-top:20px;color:var(--ink-muted);font-size:12px;display:flex;gap:16px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.dead{display:none;position:fixed;inset:0;background:rgba(14,17,19,.85);backdrop-filter:blur(3px);
+  align-items:center;justify-content:center;z-index:9}
+.dead .box{background:var(--surface);border:1px solid var(--danger);border-radius:var(--r-md);padding:26px 34px;text-align:center}
+.dead .box b{color:var(--danger-text);font-size:17px}
+</style>
+</head>
+<body>
+<div class="dead" id="dead"><div class="box"><b>Supervisor unavailable</b><br><span style="color:var(--ink-muted)">:8081 is not responding — the keeper should bring it up within a minute</span></div></div>
+
+<header>
+  <div class="logo">🦔 Strata<b>Switch</b></div>
+  <span class="pill pulse" id="p-live"><span class="dot"></span>live</span>
+  <span class="pill" id="p-oneshot" style="display:none"></span>
+  <span class="pill" id="p-silence">scheduler: —</span>
+  <span class="pill" id="p-wf">wf: —</span>
+  <span class="spacer"></span>
+  <span class="pill" id="p-ver">v0.3.0</span>
+</header>
+
+<div class="grid gauges">
+  <section class="card">
+    <h2><svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="10" rx="2"/><path d="M8 11v2M12 11v2M16 11v2"/></svg>RAM</h2>
+    <div class="stat"><span class="big" id="ram-big">—</span><span class="unit">% · <span id="ram-sub2"></span></span></div>
+    <div class="sub" id="ram-sub"></div>
+    <div class="bar"><i id="ram-bar" style="width:0%"></i></div>
+    <canvas class="tm" id="ram-chart"></canvas>
+    <div class="tags" id="ram-tags"></div>
+  </section>
+  <section class="card">
+    <h2><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 18v2M17 18v2"/></svg>VRAM</h2>
+    <div class="stat"><span class="big" id="vram-big">—</span><span class="unit">% · <span id="vram-sub2"></span></span></div>
+    <div class="sub" id="vram-sub"></div>
+    <div class="bar"><i class="info" id="vram-bar" style="width:0%"></i></div>
+    <canvas class="tm" id="vram-chart"></canvas>
+    <div class="tags" id="vram-tags"></div>
+  </section>
+  <section class="card">
+    <h2><svg viewBox="0 0 24 24"><rect x="2" y="9" width="20" height="9" rx="2"/><path d="M6 13h2M11 13h2M16 13h2"/></svg>GPU load</h2>
+    <div class="stat"><span class="big" id="gpu-big">—</span><span class="unit">% core load</span></div>
+    <div class="sub" id="gpu-sub"></div>
+    <div class="bar"><i class="purple" id="gpu-bar" style="width:0%"></i></div>
+    <canvas class="tm" id="gpu-chart"></canvas>
+    <div class="tags" id="gpu-tags"></div>
+  </section>
+  <section class="card">
+    <h2><svg viewBox="0 0 24 24"><path d="M14 14.76V5a2 2 0 1 0-4 0v9.76a4 4 0 1 0 4 0z"/></svg>GPU temperature</h2>
+    <div class="stat"><span class="big" id="temp-big">—</span><span class="unit">°C</span></div>
+    <div class="sub" id="temp-sub"></div>
+    <div class="bar"><i class="hot" id="temp-bar" style="width:0%"></i></div>
+    <canvas class="tm" id="temp-chart"></canvas>
+    <div class="tags" id="temp-tags"></div>
+  </section>
+</div>
+
+<div class="grid comps" id="comps" style="margin-top:16px"></div>
+
+<div class="stackbar">
+  <button onclick="stack('up')">▲ Stack up</button>
+  <button onclick="stack('down')">▼ Stack down</button>
+  <button onclick="post('/api/reload')">⟳ Reload switch.json</button>
+</div>
+
+<section class="card" style="margin-top:16px">
+  <h2><svg viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5M2 12l10 5 10-5"/></svg>STRATA MODEL</h2>
+  <div class="jtools">
+    <select id="strata-model"><option value="">loading…</option></select>
+    <button onclick="strataApply()">Apply</button>
+  </div>
+  <div class="sub" id="strata-model-note"></div>
+</section>
+
+<section class="card" style="margin-top:16px">
+  <h2><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Supervisor journal
+    <span class="cnt" id="j-count" style="margin-left:auto;text-transform:none;letter-spacing:0"></span></h2>
+  <div class="jtools">
+    <select id="j-comp">
+      <option value="">all components</option>
+      <option value="strata">strata</option>
+      <option value="comfy">comfy</option>
+      <option value="relay">relay-sy (orchestrator)</option>
+      <option value="mem">memory (mem)</option>
+      <option value="switch">switch</option>
+    </select>
+    <input type="text" id="j-text" placeholder="search journal text…">
+    <label class="switch on" id="j-autol" title="pin the view to the last line"><input type="checkbox" id="j-auto" checked><span class="knob"></span>auto-scroll</label>
+  </div>
+  <div class="log" id="log"></div>
+</section>
+
+<footer>
+  <span>switch :8081 · poll 2s</span>
+  <span id="f-poll">polling: —</span>
+  <span>strata monitor: <a id="f-relay" href="//127.0.0.1:8080/#monitor">:8080</a> · comfy: <a id="f-comfy" href="//127.0.0.1:8188" target="_blank">:8188</a></span>
+</footer>
+
+<script>
+const hist={ram:[],vram:[],gpu:[],temp:[]};   // up to 900 points; chart window = width in px (like Task Manager)
+const $=id=>document.getElementById(id);
+{const h=location.hostname,r=document.getElementById('f-relay'),c=document.getElementById('f-comfy');if(r)r.href='//'+h+':8080/#monitor';if(c)c.href='//'+h+':8188';}  // links to the same host, no hardcoded IP
+const fmtGB=mb=>(mb/1024).toFixed(1)+' GB';
+const fmtUp=s=>{if(!s)return'—';const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return(h?h+'h ':'')+m+'m '+Math.floor(s%60)+'s';};
+function push(h,v){if(v==null||isNaN(v))return;h.push(v);if(h.length>900)h.splice(0,h.length-900);}
+
+function pill(el,cls,txt){el.className='pill'+(cls?' '+cls:'')+(cls==='ok'||cls==='danger'||cls==='info'?' pulse':'');
+  el.innerHTML=(el.innerHTML.includes('dot')||cls?'<span class="dot"></span>':'')+txt;}
+
+async function post(path,id,method,body){
+  try{await fetch(path+(id?'?'+id:''),{method:method||'POST',body:body||null});refresh();}
+  catch(e){}
+}
+function act(id,a){const need={strata:['restart','stop'],comfy:['restart']}[id]||[];
+  if(need.includes(a)&&!confirm(id+': '+a+' — proceed?'))return;
+  post('/api/'+a,'id='+id);}
+function setAuto(id,on){post('/api/autorestart','id='+id+'&enable='+(on?1:0));}
+function stack(a){post('/api/stack',null,'POST','{"action":"'+a+'"}');}
+
+/* Chart "like in Task Manager": dark field, thin grid, corner scale,
+   freshest on the right (1 sample = 1 pixel, old scrolls off the left edge), fill under the line. */
+function drawTM(id,data,color,minV,maxV,fmtL){
+  const cv=$(id);if(!cv)return;
+  const dpr=devicePixelRatio||1;
+  const w=cv.clientWidth,h=cv.clientHeight;
+  if(!w||!h)return;
+  if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr);}
+  const g=cv.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);
+  g.clearRect(0,0,w,h);
+  g.strokeStyle='rgba(150,160,170,.10)';g.lineWidth=1;g.beginPath();
+  for(let x=w-60.5;x>0;x-=60){g.moveTo(x,0);g.lineTo(x,h);}
+  for(let y=1;y<h;y+=Math.max(20,Math.round(h/6))){g.moveTo(0,y+.5);g.lineTo(w,y+.5);}
+  g.stroke();
+  g.fillStyle='#66707a';g.font='10px ui-monospace,monospace';
+  g.textAlign='left';g.fillText(fmtL(minV),7,h-4);      // min — bottom left
+  g.textAlign='right';g.fillText(fmtL(maxV),w-7,13);    // max — top right
+  const n=data.length;if(n<2)return;
+  const step=2;                                // 1 sample (1 s) = 2 px -> window twice as short
+  const vis=Math.min(n,Math.floor(w/step));
+  const pts=data.slice(n-vis);
+  g.beginPath();
+  pts.forEach((v,i)=>{const x=w-1-(vis-1-i)*step,y=h-3-((Math.min(Math.max(v,minV),maxV)-minV)/(maxV-minV))*(h-18);
+    i?g.lineTo(x,y):g.moveTo(x,y);});
+  g.strokeStyle=color;g.lineWidth=1.4;g.stroke();
+  g.lineTo(w-1,h);g.lineTo(w-1-(vis-1)*step,h);g.closePath();
+  g.fillStyle=color.replace(/[\d.]+\)$/,'0.16)');g.fill();
+}
+
+function statePill(c){
+  const map={running:['ok','running'],stopped:['','stopped'],starting:['info','starting'],
+             stopping:['info','stopping'],restarting:['info','restarting'],paused:['warn','paused'],
+             error:['danger','error'],crashed:['danger','crashed'],killed:['danger','killed'],cooldown:['warn','pause before restart']};
+  const [cls,txt]=map[c.state]||['',c.state];
+  return '<span class="pill '+cls+(c.state==='running'?' pulse':'')+'"><span class="dot"></span>'+txt+
+         (c.exit_code!=null&&c.state!=='stopped'?' · code '+c.exit_code:'')+'</span>';
+}
+
+function renderComps(list){
+  const box=$('comps');
+  if(box.dataset.ids!==list.map(c=>c.id).join(',')){       // rebuild cards when the set changes
+    box.dataset.ids=list.map(c=>c.id).join(',');box.innerHTML='';
+    for(const c of list){
+      const d=document.createElement('section');d.className='card';d.id='comp-'+c.id;
+      d.innerHTML='<div class="comp-top"><div><div class="comp-name"></div><div class="comp-desc"></div></div><div class="st"></div></div>'+
+        '<div class="meta"><span>pid<b class="m-pid"></b></span><span>uptime<b class="m-up"></b></span>'+
+        '<span>kill prio<b class="m-kp"></b></span><span>free_url<b class="m-free"></b></span></div>'+
+        '<div class="actions">'+
+        '<button class="b-start primary">▶ Start</button><button class="b-stop danger-o">■ Stop</button>'+
+        '<button class="b-restart">↻ Restart</button><label class="switch m-boot" title="bring up at supervisor start"><input type="checkbox"><span class="knob"></span>boot at start</label><label class="switch m-auto"><input type="checkbox"><span class="knob"></span>auto-restart</label></div>';
+      box.appendChild(d);
+      d.querySelector('.b-start').onclick=()=>act(c.id,'start');
+      d.querySelector('.b-stop').onclick=()=>act(c.id,'stop');
+      d.querySelector('.b-restart').onclick=()=>act(c.id,'restart');
+      d.querySelector('.m-boot input').onchange=e=>post('/api/boot','id='+c.id+'&enable='+(e.target.checked?1:0));
+      d.querySelector('.m-auto input').onchange=e=>setAuto(c.id,e.target.checked);
+    }
+  }
+  for(const c of list){
+    const d=$('comp-'+c.id);if(!d)continue;
+    d.querySelector('.comp-name').textContent=c.id;
+    d.querySelector('.comp-desc').textContent=c.name||'';
+    d.querySelector('.st').innerHTML=statePill(c);
+    d.querySelector('.m-pid').textContent=c.pid||'—';
+    d.querySelector('.m-up').textContent=fmtUp(c.uptime);
+    d.querySelector('.m-kp').textContent=c.kill_priority;
+    d.querySelector('.m-free').textContent=c.free_configured?'yes':'no';
+    const inp=d.querySelector('.m-auto input');
+    if(inp!==document.activeElement)inp.checked=!!c.auto_restart;
+    d.querySelector('.m-auto').classList.toggle('on',!!c.auto_restart);
+    const binp=d.querySelector('.m-boot input');
+    if(binp!==document.activeElement)binp.checked=!!c.boot;
+    d.querySelector('.m-boot').classList.toggle('on',!!c.boot);
+    d.querySelector('.b-start').disabled=c.state!=='stopped'&&c.state!=='error'&&c.state!=='crashed'&&c.state!=='killed';
+    d.querySelector('.b-stop').disabled=c.state==='stopped';
+  }
+}
+
+function memLevel(v,soft,hard){return v<hard?'danger':v<soft?'warn':'';}
+/* process pill: always in place, 0 when the component is not running */
+function procPill(name,color,mb,unit){
+  return '<span class="pill" style="font-size:11px"><span class="dot" style="background:'+color+
+         '"></span>'+name+': '+fmtGB(mb||0)+' '+unit+'</span>';
+}
+function renderStatus(s){
+  $('p-ver').textContent='v'+(s.version||'?');
+  const m=s.memory||{},last=m.last||{};
+  const comps=s.components||[];
+  const st=comps.find(c=>c.id==='strata')||{},cm=comps.find(c=>c.id==='comfy')||{};
+  const stRss=st.state==='running'&&st.mem?st.mem.rss_mb:0, cmRss=cm.state==='running'&&cm.mem?cm.mem.rss_mb:0;
+  const stVram=st.state==='running'&&st.mem?st.mem.vram_mb:0, cmVram=cm.state==='running'&&cm.mem?cm.mem.vram_mb:0;
+  pill($('p-live'),'ok','live');
+
+  if(last.ram){
+    const avail=last.ram.available_mb,pct=last.ram.used_pct;
+    $('ram-big').textContent=pct.toFixed(1);
+    $('ram-sub2').textContent=(last.ram.total_mb-avail)+' / '+last.ram.total_mb+' MB';
+    $('ram-sub').textContent='free '+fmtGB(avail)+(last.cpu_pct!=null?' · CPU '+last.cpu_pct.toFixed(1)+'%':'')+' · sample '+last.ts;
+    $('ram-bar').style.width=pct+'%';$('ram-bar').className='blue';
+    push(hist.ram,pct);                    // % USED (like in Task Manager), not free
+    $('ram-tags').innerHTML=(avail<1024?'<span class="tag hard">hard shortage · hard: &lt;1 GB</span>':avail<4096?'<span class="tag">soft shortage · soft: &lt;4 GB</span>':'')+
+      procPill('strata','var(--purple)',stRss,'RAM')+procPill('comfyui','var(--info)',cmRss,'RAM');
+  }
+  if(last.vram){
+    const u=last.vram.used_pct;
+    $('vram-big').textContent=u.toFixed(1);$('vram-sub2').textContent=last.vram.used_mb+' / '+last.vram.total_mb+' MB';
+    $('vram-sub').textContent='sample '+last.ts;
+    $('vram-bar').style.width=u+'%';$('vram-bar').className='violet';
+    push(hist.vram,u);
+    $('vram-tags').innerHTML=(u>=97?'<span class="tag hard">hard: VRAM ≥97%</span> ':'')+
+      '<span class="pill" style="font-size:11px"><span class="dot" style="background:var(--purple)"></span>strata: '+(stVram||0)+' MB VRAM</span>'+
+      '<span class="pill" style="font-size:11px"><span class="dot" style="background:var(--info)"></span>comfyui: '+(cmVram||0)+' MB VRAM</span>';
+  }
+  const gpu=last.gpu||{};
+  if(gpu.util_pct!=null){
+    $('gpu-big').textContent=Math.round(gpu.util_pct);
+    $('gpu-sub').textContent='core utilization (nvidia-smi) · sample '+last.ts;
+    $('gpu-bar').style.width=gpu.util_pct+'%';
+    push(hist.gpu,gpu.util_pct);
+    $('gpu-tags').innerHTML='';   // process VRAM pills — on the VRAM card
+  }else{$('gpu-big').textContent='n/a';$('gpu-sub').textContent='nvidia-smi does not report utilization';}
+  if(gpu.temp_c!=null){
+    const tc=Math.round(gpu.temp_c);
+    $('temp-big').textContent=tc;
+    $('temp-sub').textContent='70 °C — warm, 85 °C — overheating · sample '+last.ts;
+    $('temp-bar').style.width=Math.min(tc,100)+'%';
+    $('temp-bar').className=tc>=85?'danger':tc>=70?'warn':'hot';
+    push(hist.temp,tc);
+    $('temp-tags').innerHTML=tc>=85?'<span class="tag hard">overheating</span>':tc>=70?'<span class="tag">warm</span>':'';
+  }else{$('temp-big').textContent='n/a';$('temp-sub').textContent='nvidia-smi does not report temperature';}
+  renderComps(s.components||[]);
+}
+
+/* relay-sy scheduler: two pills in the header; details — in the journal (merged by the server) */
+async function renderRelayPills(){
+  let o;
+  try{const r=await fetch('/api/orch',{cache:'no-store'});o=await r.json();if(o.error)throw new Error(o.error);}
+  catch(e){
+    const relay=(window._comps||[]).find(c=>c.id==='relay');
+    if(!relay||relay.state==='stopped'){pill($('p-silence'),'','scheduler off');}
+    else{pill($('p-silence'),'warn','relay alive, :8080 silent');}
+    $('p-oneshot').style.display='none';
+    pill($('p-wf'),'','wf: —');
+    return;}
+  const st=o.state||{},w=o.wf||{},g=o.gate||{};
+  const qn=x=>x&&typeof x==='object'?Object.values(x).reduce((a,b)=>a+(+b||0),0):(+x||0);
+  const q=qn(g.queue);
+  const ep=$('p-oneshot'),os=st.oneshot;
+  if(os&&(os.kind||os.owner)&&Date.now()/1000-(os.ts||0)<900){
+    const t=(os.kind||'drop')+(os.owner?' \u00b7 '+os.owner:'')+' \u00b7 '+new Date((os.ts||0)*1000).toLocaleTimeString('en-GB');
+    pill(ep,os.active?'info':'','\u043e\u0434\u043d\u043e\u0440\u0430\u0437\u043e\u0432\u044b\u0439: '+t);
+    ep.style.display='';
+  }else ep.style.display='none';
+  if(st.active_image)      pill($('p-silence'),'purp','render #'+String(st.active_image).slice(-6)+' running');
+  else if(st.active_text&&st.oneshot&&st.oneshot.active) pill($('p-silence'),'info','one-shot '+(st.oneshot.kind||'drop')+' '+(st.oneshot.owner||'')+' · '+Math.round(st.active_text)+' s');
+  else if(st.active_text)  pill($('p-silence'),'info',(st.agent_owner||st.model||'auto')+' · '+Math.round(st.active_text)+' s');
+  else if(st.loading)      pill($('p-silence'),'info','engine loading');
+  else if(st.draining)     pill($('p-silence'),'warn','drain');
+  else                     pill($('p-silence'),'','scheduler quiet: '+Math.round(st.quiet_for||0)+' s');
+  let wfTxt='wf: '+(w.registered||0)+' registered';
+  if(q)wfTxt+=' · queued '+q;
+  if(w.health_gate)wfTxt+=' · comfy gate';
+  pill($('p-wf'),(w.health_gate?'warn':''),wfTxt);
+  
+}
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');}
+const JRE=/^\[(\d{2}:\d{2}:\d{2})\]\s+\[([^\]]+)\]\s+([\s\S]*)$/;
+function jTag(tag){
+  if(tag==='mem')return'mem';
+  if(tag.indexOf('relay')===0)return'relay';
+  if(tag==='strata'||tag==='comfy')return tag;
+  return'switch';
+}
+function jCls(tag,body){
+  if(/error|crash|OOM|failed|unavailable|not responding|failure|invalid|corrupt/i.test(body))return'err';
+  if(tag==='mem'||/shortage|hard|soft/i.test(body))return'memw';
+  if(/started|ready|done|success|free|loaded|restored/i.test(body))return'ok';
+  if(tag.indexOf('relay')===0)return'rel';
+  return'sw';
+}
+let lastLogHtml='';
+async function refreshLogs(){
+  try{const comp=$('j-comp').value;
+    const r=await fetch('/api/logs?n=1000'+(comp?('&comp='+encodeURIComponent(comp)):''),{cache:'no-store'});const d=await r.json();
+    const txt=$('j-text').value.trim().toLowerCase();
+    const rows=[];
+    for(const l of (d.lines||[])){
+      const mm=JRE.exec(l);
+      const rawTag=mm?mm[2]:'', tag=mm?jTag(mm[2]):'switch';
+      const ts=mm?mm[1]:'', body=mm?mm[3]:l;
+      if(txt&&!(tag+' '+body).toLowerCase().includes(txt))continue;
+      rows.push('<div><span class="t">['+ts+']</span> <span class="t">['+tag+']</span> <span class="'+jCls(rawTag,body)+'">'+
+        body.replace(/</g,'&lt;')+'</span></div>');
+    }
+    const html=rows.join('');
+    if(html!==lastLogHtml){lastLogHtml=html;$('log').innerHTML=html;}
+    $('j-count').textContent=rows.length+' lines';
+    if($('j-auto').checked){const el=$('log');el.scrollTop=el.scrollHeight;}
+  }catch(e){}
+}
+$('j-comp').onchange=refreshLogs;
+$('j-text').oninput=refreshLogs;
+$('j-auto').onchange=e=>$('j-autol').classList.toggle('on',e.target.checked);
+
+async function refresh(){
+  try{
+    const r=await fetch('/api/status',{cache:'no-store'});
+    const s=await r.json();
+    window._comps=s.components||[];
+    renderStatus(s);
+    $('dead').style.display='none';
+    $('f-poll').textContent='polling: '+new Date().toLocaleTimeString('en-GB');
+    drawTM('ram-chart',hist.ram,'rgba(29,78,216,1)',0,100,v=>v+'%');
+    drawTM('vram-chart',hist.vram,'rgba(192,132,252,1)',0,100,v=>v+'%');
+    drawTM('gpu-chart',hist.gpu,'rgba(109,40,217,1)',0,100,v=>v+'%');
+    drawTM('temp-chart',hist.temp,'rgba(245,181,61,1)',30,100,v=>v+' °C');
+    renderRelayPills();
+  }catch(e){
+    pill($('p-live'),'danger','no connection');
+    $('dead').style.display='flex';
+  }
+}
+async function loadStrataPresets(){
+  try{
+    const r=await fetch('/api/strata/presets',{cache:'no-store'});const d=await r.json();
+    const sel=$('strata-model');sel.innerHTML='';
+    (d.presets||[]).forEach(function(p){
+      const o=document.createElement('option');o.value=p.name;
+      o.textContent=p.name+' · '+(p.model||'')+' · '+(p.context?Math.round(p.context/1024)+'K':'')+(p.active?' · active':'');
+      sel.appendChild(o);
+    });
+    $('strata-model-note').textContent='current preset: '+(d.current||'—')+(d.error?(' · error: '+d.error):'');
+  }catch(e){$('strata-model-note').textContent='failed to load presets: '+e;}
+}
+async function strataApply(){
+  const sel=$('strata-model').value;
+  if(!sel){$('strata-model-note').textContent='select a preset';return;}
+  await fetch('/api/strata/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:sel})});
+  $('strata-model-note').textContent='switching to preset "'+sel+'" (native Strata command)…';
+  setTimeout(loadStrataPresets,6000);
+}
+loadStrataPresets();
+refresh();setInterval(refresh,1000);
+refreshLogs();setInterval(refreshLogs,5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,157 @@
+{
+  "_hint": "Real Linux config v0.3.0 (without relay — it is added separately). web :8081, strata serve :8082 (native Strata run-config from ~/.local/state/strata/launch/<preset>.json), comfy :8188. Presets are applied with the native `strata launch --preset` command; our own tuner was removed. conflict_policy=off for the transition period (strata holds RSS forever without relay — a fixed pair would guillotine comfy on every model load).",
+  "web": {
+    "host": "0.0.0.0",
+    "port": 8081
+  },
+  "strata_state": {
+    "preset": "TBrill 2.0 256K par2",
+    "profile": "~/.local/state/strata/launch/tbrill-2-0-256k-par2.json"
+  },
+  "components": [
+    {
+      "id": "relay",
+      "name": "relay-sy :8080 (orchestrator)",
+      "order": 5,
+      "boot": true,
+      "auto_restart": true,
+      "max_restarts": 5,
+      "backoff_s": 10,
+      "cmd": [
+        "/usr/bin/python3",
+        "-u",
+        "relay-sy.py"
+      ],
+      "cwd": "relay-sy",
+      "kill_priority": 40,
+      "oom_score_adj": 0
+    },
+    {
+      "id": "strata",
+      "name": "Strata serve :8082 (native preset)",
+      "order": 10,
+      "boot": false,
+      "auto_restart": true,
+      "max_restarts": 3,
+      "backoff_s": 20,
+      "cmd": [
+        "~/.local/share/strata/components/control/0.1.77/python/bin/python3.12",
+        "-u",
+        "~/.local/share/strata/components/control/0.1.77/serve/server.py",
+        "--engine",
+        "strata",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8082",
+        "--config",
+        "~/.local/state/strata/launch/tbrill-2-0-256k-par2.json"
+      ],
+      "cwd": ".",
+      "env": {
+        "STRATA_ARENA_RAM_WAIT_S": "90",
+        "STRATA_SLOT_RAM_RESERVE_GIB": "1.5"
+      },
+      "free_url": "http://127.0.0.1:8082/v1/unload",
+      "free_method": "POST",
+      "free_payload": {},
+      "free_timeout_s": 180,
+      "kill_priority": 20,
+      "oom_score_adj": 500
+    },
+    {
+      "id": "comfy",
+      "name": "ComfyUI :8188",
+      "order": 40,
+      "boot": false,
+      "auto_restart": false,
+      "cmd": [
+        "~/comfy-run.sh"
+      ],
+      "cwd": "~/ComfyUI",
+      "free_url": "http://127.0.0.1:8188/free",
+      "free_method": "POST",
+      "free_payload": {
+        "unload_models": true,
+        "free_memory": true
+      },
+      "free_timeout_s": 60,
+      "kill_priority": 10,
+      "oom_score_adj": 600,
+      "env": {
+        "CUDA_PATH": "~/ComfyUI/venv/lib/python3.13/site-packages/nvidia/cu13",
+        "LD_LIBRARY_PATH": "~/ComfyUI/venv/lib/python3.13/site-packages/nvidia/cu13/lib:~/ComfyUI/venv/lib/python3.13/site-packages/nvvfx/libs"
+      }
+    }
+  ],
+  "rules": {
+    "auto_restart": true,
+    "max_restarts": 3,
+    "restart_window_s": 300,
+    "backoff_s": 10,
+    "stack_up_boot": true,
+    "strata_cache_mib": 20480,
+    "strata_cache_slots": 8,
+    "strata_vram_elastic": true,
+    "strata_spill_dir": "~/Strata-data/conversation-spill",
+    "strata_spill_mib": 16384,
+    "strata_spill_persist": true,
+    "strata_engine_binary": "~/Strata-main/build-main/strata",
+    "strata_launch_args": [
+      "--batch",
+      "2",
+      "--batch-mtp"
+    ],
+    "strata_launch_args_by_preset": {
+      "TBrill 2.0 256K par2": [
+        "--batch",
+        "2",
+        "--batch-mtp",
+        "--conversation-cache-mib",
+        "20480",
+        "--conversation-cache-slots",
+        "8",
+        "--conversation-spill-dir",
+        "~/Strata-data/conversation-spill",
+        "--conversation-spill-mib",
+        "16384",
+        "--conversation-spill-persist"
+      ],
+      "TBrill 2.0 256K": [
+        "--conversation-cache-mib",
+        "20480",
+        "--conversation-cache-slots",
+        "8",
+        "--conversation-spill-dir",
+        "~/Strata-data/conversation-spill",
+        "--conversation-spill-mib",
+        "16384",
+        "--conversation-spill-persist"
+      ],
+      "IQ3_S 256K": [
+        "--conversation-cache-mib",
+        "1024",
+        "--conversation-cache-slots",
+        "8",
+        "--conversation-spill-dir",
+        "~/Strata-data/conversation-spill",
+        "--conversation-spill-mib",
+        "8192",
+        "--conversation-spill-persist"
+      ]
+    }
+  },
+  "mem": {
+    "enabled": true,
+    "interval_s": 5,
+    "ram_soft_avail_mb": 12288,
+    "ram_hard_avail_mb": 4096,
+    "vram_soft_pct": 85,
+    "vram_hard_pct": 95,
+    "oom_score_adj": 300,
+    "supervisor_oom_score_adj": -500,
+    "hold_vram_mb": 2500,
+    "hold_rss_mb": 6000
+  },
+  "journal_extra": []
+}
