@@ -1455,7 +1455,7 @@ def main():
         print(f"[switch] supervisor oom_score_adj = {soa}", flush=True)
     except OSError:
         print("[switch] failed to lower oom_score_adj (needs root rights); "
-              "the systemd unit with OOMScoreAdjust=-500 is recommended", flush=True)
+              "continuing without supervisor OOM protection", flush=True)
 
     web_cfg = CFG.get("web", {})
     host = web_cfg.get("host", "0.0.0.0")
