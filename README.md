@@ -45,8 +45,12 @@ q4-family presets only).
    `--port 8082` from the preset run-config, and relay proxies to `127.0.0.1:8082`.
    A 256K-context preset with `--parallel 2` (where the model supports it) is the
    tested shape.
-2. Check the paths in `strata-switch/switch.json` and
-   `strata-switch/relay-sy/relay-sy.json` (they use `~/...`, no hardcoded home).
+2. Copy the example configs and adjust them for your host:
+   `cp strata-switch/switch.example.json strata-switch/switch.json` and
+   `cp strata-switch/relay-sy/relay-sy.example.json strata-switch/relay-sy/relay-sy.json`
+   — engine binary path, control-component version, ComfyUI venv paths,
+   `public_base`, GPU VRAM and your preset's launch args. Live configs are
+   gitignored (host-specific); paths use `~/...`, no hardcoded home.
 3. Run `strata-switch/start-all.sh` (cron keeper + supervisor). Dashboard:
    `http://127.0.0.1:8081`. Apply/resume presets from the dashboard card — switching
    presets inside the Strata GUI does not reach the supervisor component.

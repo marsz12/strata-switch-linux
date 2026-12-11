@@ -10,3 +10,7 @@ switch.out.log
 *.err
 # workflow graphs are project content kept only on the server
 relay-sy/data/workflows/
+
+# Live deployment configs (host-specific) — copy from *.example.json
+/switch.json
+/relay-sy/relay-sy.json

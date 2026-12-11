@@ -1,12 +1,12 @@
 {
-  "_hint": "Real Linux config v0.3.0 (without relay — it is added separately). web :8081, strata serve :8082 (native Strata run-config from ~/.local/state/strata/launch/<preset>.json), comfy :8188. Presets are applied with the native `strata launch --preset` command; our own tuner was removed. conflict_policy=off for the transition period (strata holds RSS forever without relay — a fixed pair would guillotine comfy on every model load).",
+  "_hint": "Template: copy to switch.json and adjust every path for your host (control <control-version> = ls ~/.local/share/strata/components/control; comfy venv <python3.13> = your venv python dir; per-preset args below are an EXAMPLE — replace preset names/values with your own Strata presets). Live switch.json is gitignored (host-specific).",
   "web": {
     "host": "0.0.0.0",
     "port": 8081
   },
   "strata_state": {
-    "preset": "TBrill 2.0 256K par2",
-    "profile": "~/.local/state/strata/launch/tbrill-2-0-256k-par2.json"
+    "preset": "",
+    "profile": ""
   },
   "components": [
     {
@@ -35,9 +35,9 @@
       "max_restarts": 3,
       "backoff_s": 20,
       "cmd": [
-        "~/.local/share/strata/components/control/0.1.77/python/bin/python3.12",
+        "~/.local/share/strata/components/control/<control-version>/python/bin/python3.12",
         "-u",
-        "~/.local/share/strata/components/control/0.1.77/serve/server.py",
+        "~/.local/share/strata/components/control/<control-version>/serve/server.py",
         "--engine",
         "strata",
         "--host",
@@ -45,7 +45,7 @@
         "--port",
         "8082",
         "--config",
-        "~/.local/state/strata/launch/tbrill-2-0-256k-par2.json"
+        "~/.local/state/strata/launch/<preset>.json"
       ],
       "cwd": ".",
       "env": {
@@ -66,7 +66,13 @@
       "boot": false,
       "auto_restart": false,
       "cmd": [
-        "~/comfy-run.sh"
+        "~/ComfyUI/venv/bin/python",
+        "main.py",
+        "--listen",
+        "0.0.0.0",
+        "--port",
+        "8188",
+        "--fast-disk"
       ],
       "cwd": "~/ComfyUI",
       "free_url": "http://127.0.0.1:8188/free",
@@ -79,8 +85,8 @@
       "kill_priority": 10,
       "oom_score_adj": 600,
       "env": {
-        "CUDA_PATH": "~/ComfyUI/venv/lib/python3.13/site-packages/nvidia/cu13",
-        "LD_LIBRARY_PATH": "~/ComfyUI/venv/lib/python3.13/site-packages/nvidia/cu13/lib:~/ComfyUI/venv/lib/python3.13/site-packages/nvvfx/libs"
+        "CUDA_PATH": "~/ComfyUI/venv/lib/<python3.13>/site-packages/nvidia/cu13",
+        "LD_LIBRARY_PATH": "~/ComfyUI/venv/lib/<python3.13>/site-packages/nvidia/cu13/lib:~/ComfyUI/venv/lib/<python3.13>/site-packages/nvvfx/libs"
       }
     }
   ],
@@ -90,49 +96,23 @@
     "restart_window_s": 300,
     "backoff_s": 10,
     "stack_up_boot": true,
-    "strata_cache_mib": 20480,
-    "strata_cache_slots": 8,
+    "strata_cache_mib": 8192,
+    "strata_cache_slots": 4,
     "strata_vram_elastic": true,
     "strata_spill_dir": "~/Strata-data/conversation-spill",
-    "strata_spill_mib": 16384,
+    "strata_spill_mib": 8192,
     "strata_spill_persist": true,
-    "strata_engine_binary": "~/Strata-main/build-main/strata",
-    "strata_launch_args": [
-      "--batch",
-      "2",
-      "--batch-mtp"
-    ],
+    "strata_engine_binary": "",
+    "strata_launch_args": [],
     "strata_launch_args_by_preset": {
-      "TBrill 2.0 256K par2": [
+      "Example Preset 256K": [
         "--batch",
         "2",
         "--batch-mtp",
         "--conversation-cache-mib",
-        "20480",
-        "--conversation-cache-slots",
-        "8",
-        "--conversation-spill-dir",
-        "~/Strata-data/conversation-spill",
-        "--conversation-spill-mib",
-        "16384",
-        "--conversation-spill-persist"
-      ],
-      "TBrill 2.0 256K": [
-        "--conversation-cache-mib",
-        "20480",
-        "--conversation-cache-slots",
-        "8",
-        "--conversation-spill-dir",
-        "~/Strata-data/conversation-spill",
-        "--conversation-spill-mib",
-        "16384",
-        "--conversation-spill-persist"
-      ],
-      "IQ3_S 256K": [
-        "--conversation-cache-mib",
         "70%",
         "--conversation-cache-slots",
-        "8",
+        "4",
         "--conversation-spill-dir",
         "~/Strata-data/conversation-spill",
         "--conversation-spill-mib",

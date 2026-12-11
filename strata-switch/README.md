@@ -26,7 +26,12 @@ Layout:
 Setup, engine build and the beta status of the workflow path are described in the
 **strata-switch** section at the top of the repo-root `README.md` — start there.
 In short: compile the engine from this repo first, create a Strata preset serving
-on port **8082** for relay, then run `start-all.sh`.
+on port **8082** for relay, copy the example configs
+(`cp switch.example.json switch.json` and
+`cp relay-sy/relay-sy.example.json relay-sy/relay-sy.json`) and adjust the paths
+for your host, then run `start-all.sh`. Live configs are gitignored
+(host-specific); the examples carry placeholders for the control-component
+version, the ComfyUI venv and your preset's launch args.
 
 Video input setup: install ffmpeg/ffprobe (e.g. static build in `~/.local/bin`),
 set `video.ffmpeg` / `video.ffprobe` in `relay-sy.json`, restart relay, then send
