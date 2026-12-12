@@ -1113,8 +1113,15 @@ def transition_text(why):
                 ST["engine_loaded"] = True
                 ST["last_activity"] = time.time()
                 return
+            if not serve_is_loading():
+                # Not loading after all: the engine was UNLOADING (big RSS while
+                # exiting, then the process died unloaded, so loaded never
+                # becomes true). Stop waiting and fall through to the normal
+                # load path below instead of hanging until the deadline.
+                break
             time.sleep(5)
-        raise RuntimeError("waiting for the in-progress engine load exceeded 900 s")
+        else:
+            raise RuntimeError("waiting for the in-progress engine load exceeded 900 s")
     if engine_loaded:
         restore_vram_after_comfy(why)   # #533: expert cache back, if the render shrank it
         # engine already holds VRAM — the VRAM_NEED bar is unreachable, do not stop comfy;
