@@ -216,6 +216,7 @@ footer{margin-top:20px;color:var(--ink-muted);font-size:12px;display:flex;gap:16
   <div class="jtools">
     <select id="strata-model"><option value="">loading…</option></select>
     <button onclick="strataApply()">Apply</button>
+    <button onclick="strataApply(true)" title="stop the engine and switch now, interrupting in-flight chats">Apply now</button>
   </div>
   <div class="sub" id="strata-model-note"></div>
 </section>
@@ -502,11 +503,12 @@ async function loadStrataPresets(){
     $('strata-model-note').textContent='current preset: '+(d.current||'—')+(d.error?(' · error: '+d.error):'')+((d.op&&d.op.phase&&d.op.phase!=='done'&&d.op.status)?(' · '+d.op.status):'');
   }catch(e){$('strata-model-note').textContent='failed to load presets: '+e;}
 }
-async function strataApply(){
+async function strataApply(force){
   const sel=$('strata-model').value;
   if(!sel){$('strata-model-note').textContent='select a preset';return;}
   try{
-    const r=await fetch('/api/strata/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:sel})});
+    if(force){$('strata-model-note').textContent='stopping engine to switch now…';await fetch('/api/stop?id=strata',{method:'POST'});}
+    const r=await fetch('/api/strata/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:sel,force:!!force})});
     const resp=await r.json().catch(function(){return {};});
     if(resp && resp.ok===false){$('strata-model-note').textContent='error: '+(resp.error||('HTTP '+r.status));loadStrataPresets();return;}
   }catch(e){$('strata-model-note').textContent='error: '+e;return;}

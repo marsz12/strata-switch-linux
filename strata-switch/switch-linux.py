@@ -1138,7 +1138,7 @@ def _strata_inject_vram(profile):
 
 
 
-def _strata_apply_preset(name, tune="auto"):
+def _strata_apply_preset(name, tune="auto", force=False):
     """Switch the engine to a ready Strata preset — just launch, no tuning.
 
     We do not edit the preset run-config: switch passes its launch options via
@@ -1157,7 +1157,9 @@ def _strata_apply_preset(name, tune="auto"):
         # queued requests simply wait for it to come up — then restarting is fine.
         comp0 = S.comps.get("strata")
         engine_up = bool((comp0 and comp0.proc and comp0.proc.poll() is None) or _strata_port_busy())
-        if engine_up and _strata_queue_busy():
+        if force and engine_up and _strata_queue_busy():
+            LOG.add("strata", f"forced preset switch to '{name}' despite busy relay")
+        if engine_up and _strata_queue_busy() and not force:
             # Wait for a quiet moment instead of refusing (the dashboard used to
             # swallow this refusal and look like nothing happened). Bounded:
             # long turns finish within a few minutes; renders do not block text.
@@ -1381,7 +1383,7 @@ class Handler(BaseHTTPRequestHandler):
             if not preset:
                 self._send(400, {"ok": False, "error": "preset required"})
                 return
-            threading.Thread(target=_strata_apply_preset, args=(preset,), daemon=True).start()
+            threading.Thread(target=_strata_apply_preset, args=(preset, "auto", bool(data.get("force"))), daemon=True).start()
             self._send(200, {"ok": True, "async": True, "preset": preset})
         elif route == "/api/reload":
             try:
