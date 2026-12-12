@@ -1158,7 +1158,19 @@ def _strata_apply_preset(name, tune="auto"):
         comp0 = S.comps.get("strata")
         engine_up = bool((comp0 and comp0.proc and comp0.proc.poll() is None) or _strata_port_busy())
         if engine_up and _strata_queue_busy():
-            return {"ok": False, "error": "relay is busy — preset switch postponed"}
+            # Wait for a quiet moment instead of refusing (the dashboard used to
+            # swallow this refusal and look like nothing happened). Bounded:
+            # long turns finish within a few minutes; renders do not block text.
+            _t_wait = time.time()
+            while _strata_queue_busy() and time.time() - _t_wait < 240:
+                STRATA_OP.update({"phase": "wait", "status": "relay busy — waiting for a pause to switch preset", "error": "",
+                                   "at": time.strftime("%Y-%m-%d %H:%M:%S"), "preset": name})
+                time.sleep(5)
+            if _strata_queue_busy():
+                STRATA_OP.update({"phase": "wait", "status": "relay busy — preset switch postponed",
+                                  "error": "relay is busy — preset switch postponed",
+                                  "at": time.strftime("%Y-%m-%d %H:%M:%S"), "preset": name})
+                return {"ok": False, "error": "relay is busy — preset switch postponed"}
 
         STRATA_OP.update({"phase": "stop", "status": "stopping the engine", "error": "",
                            "at": time.strftime("%Y-%m-%d %H:%M:%S"), "preset": name})
