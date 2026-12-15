@@ -1485,7 +1485,12 @@ def install_signals():
 # ---------------------------------------------------------------------------
 
 _NO_DEFAULT = object()
-WF_TYPES = {"string", "int", "float", "bool"}
+WF_TYPES = {"string", "int", "float", "bool", "path", "image_b64"}
+WF_IMG_TYPES = {"path", "image_b64"}
+WF_IMG_MAX_BYTES = 20 * 1024 * 1024
+COMFY_DIR = os.path.expanduser(str(CFG.get("comfy_dir") or "~/ComfyUI"))
+COMFY_INPUT_DIR = os.path.join(COMFY_DIR, "input")
+COMFY_PYTHON = os.path.expanduser(str(CFG.get("comfy_python") or "~/ComfyUI/venv/bin/python"))
 WF_KINDS = {"image", "video", "audio", "file"}
 # comfy history output buckets (donor collect_files: images/gifs/audio/files)
 WF_BUCKET_KIND = {"images": "image", "gifs": "video", "videos": "video",
@@ -1519,6 +1524,10 @@ def coerce_param(v, ptype, pname):
             if isinstance(v, bool):
                 raise ValueError("expected float")
             return float(v)
+        if ptype in WF_IMG_TYPES:
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError("expected a non-empty string (path or base64)")
+            return v
     except (ValueError, TypeError):
         raise OrchError(400, f"param '{pname}': expected {ptype}, got {v!r}")
     raise OrchError(400, f"param '{pname}': unknown type {ptype!r}")
@@ -1608,7 +1617,190 @@ def wf_validate_payload(payload):
     if not isinstance(heavy, bool):
         raise OrchError(400, "heavy_task: bool required (true — full engine unload for this graph)")
     return {"name": name, "description": str(payload.get("description") or "")[:500],
-            "workflow": wf, "params": norm_params, "outputs": norm_outs, "heavy_task": heavy}
+            "docs": str(payload.get("docs") or "")[:4000], "workflow": wf, "params": norm_params, "outputs": norm_outs, "heavy_task": heavy}
+
+
+# --- image params (path / image_b64): files in ComfyUI/input ---
+
+def _img_ext(data):
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    return None
+
+
+def _input_dest(filename):
+    """Free destination path in ComfyUI/input for filename (numeric suffix on collision)."""
+    dest = os.path.join(COMFY_INPUT_DIR, filename)
+    if not os.path.exists(dest):
+        return dest, filename
+    stem, ext = os.path.splitext(filename)
+    n = 1
+    while True:
+        cand = f"{stem}_{n}{ext}"
+        dest = os.path.join(COMFY_INPUT_DIR, cand)
+        if not os.path.exists(dest):
+            return dest, cand
+        n += 1
+
+
+def cleanup_image_files(files):
+    for f in files or []:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def materialize_image_params(schema, given, tag):
+    """Resolve path/image_b64 params into files in ComfyUI/input.
+    Returns (given2, temp_files): given2 maps image params to input filenames.
+    A 'path' already inside ComfyUI/input is referenced as-is (never deleted);
+    copies and decoded b64 files are temp and must be cleaned by the caller
+    after the job (or check) finishes. On error partial copies are removed
+    here and OrchError is raised."""
+    given2 = dict(given or {})
+    temps = []
+    try:
+        os.makedirs(COMFY_INPUT_DIR, exist_ok=True)
+        for p in schema:
+            if p["type"] not in WF_IMG_TYPES:
+                continue
+            name = p["name"]
+            if name in given2:
+                raw = given2[name]
+            elif p.get("default") is not None:
+                raw = p["default"]
+            else:
+                continue
+            if p["type"] == "path":
+                if not isinstance(raw, str) or not raw.strip():
+                    raise OrchError(400, f"param '{name}': path must be a non-empty string")
+                src = raw.strip()
+                if not os.path.isabs(src):
+                    src = os.path.join(COMFY_DIR, src)
+                src = os.path.normpath(src)
+                if not os.path.isfile(src):
+                    raise OrchError(400, f"param '{name}': file not found: {raw}")
+                if os.path.getsize(src) > WF_IMG_MAX_BYTES:
+                    raise OrchError(400, f"param '{name}': file larger than 20 MB: {raw}")
+                if os.path.realpath(os.path.dirname(src)) == os.path.realpath(COMFY_INPUT_DIR):
+                    given2[name] = os.path.basename(src)   # already in input: reference only, never cleaned
+                    continue
+                dest, fname = _input_dest(os.path.basename(src))
+                shutil.copyfile(src, dest)
+                temps.append(dest)
+                given2[name] = fname
+            else:  # image_b64
+                if not isinstance(raw, str) or not raw.strip():
+                    raise OrchError(400, f"param '{name}': image_b64 must be a non-empty base64 string")
+                s = raw.strip()
+                if s.startswith("data:") and "," in s:
+                    s = s.split(",", 1)[1]
+                try:
+                    data = base64.b64decode("".join(s.split()), validate=True)
+                except Exception:
+                    raise OrchError(400, f"param '{name}': invalid base64 data")
+                if len(data) > WF_IMG_MAX_BYTES:
+                    raise OrchError(400, f"param '{name}': decoded image larger than 20 MB")
+                ext = _img_ext(data)
+                if not ext:
+                    raise OrchError(400, f"param '{name}': not a recognized image (png/jpeg/webp/gif)")
+                dest, fname = _input_dest(f"relay_{tag}_{name}{ext}")
+                with open(dest, "wb") as f:
+                    f.write(data)
+                temps.append(dest)
+                given2[name] = fname
+    except BaseException:
+        cleanup_image_files(temps)
+        raise
+    return given2, temps
+
+
+def _params_echo(given, schema):
+    """params_echo for the job record: base64 payloads are never stored whole."""
+    echo = dict(given or {})
+    for p in schema:
+        if p["type"] == "image_b64" and isinstance(echo.get(p["name"]), str):
+            echo[p["name"]] = f"<image_b64 {len(echo[p['name']])} chars>"
+    return echo
+
+
+# --- /wf/check: comfy-side validation in a CPU helper subprocess ---
+# Runs the ComfyUI venv python with --cpu (no VRAM touched), initializes the
+# custom-node registry like the real server (with a minimal PromptServer stub
+# for import-time route decorators), then calls execution.validate_prompt
+# in-process. The graph is never queued or rendered.
+_WFCHECK_HELPER = r'''
+import sys, os, json, asyncio
+sys.argv = ["wfcheck", "--cpu", "--disable-assets"]
+sys.path.insert(0, os.getcwd())
+import server
+from aiohttp import web
+from types import SimpleNamespace
+class _Stub:
+    routes = web.RouteTableDef()
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+_Stub.app = SimpleNamespace(router=SimpleNamespace(frozen=True), add_routes=lambda *a, **k: None)
+server.PromptServer.instance = _Stub()
+import nodes, execution
+async def _main():
+    await nodes.init_extra_nodes(init_custom_nodes=True, init_api_nodes=True)
+    data = json.load(sys.stdin)
+    valid, error, good, node_errors = await execution.validate_prompt(
+        str(data.get("prompt_id") or "wfcheck"), data.get("graph") or {}, None)
+    print("WFCHECK_RESULT:" + json.dumps(
+        {"ok": bool(valid), "error": error, "node_errors": node_errors,
+         "good_outputs": good}, default=str), flush=True)
+asyncio.run(_main())
+'''
+
+
+def validate_graph_comfy(graph):
+    """Validate a substituted graph with the own validate_prompt of ComfyUI in
+    a throwaway CPU subprocess (ComfyUI venv). Never queues a prompt."""
+    payload = json.dumps({"prompt_id": "wfcheck", "graph": graph}).encode("utf-8")
+    try:
+        r = subprocess.run([COMFY_PYTHON, "-c", _WFCHECK_HELPER], input=payload,
+                           capture_output=True, timeout=300, cwd=COMFY_DIR)
+    except subprocess.TimeoutExpired:
+        raise OrchError(502, "wf/check: comfy validation helper timed out (300 s)")
+    except OSError as e:
+        raise OrchError(502, f"wf/check: cannot start comfy python {COMFY_PYTHON}: {e}")
+    out = (r.stdout or b"").decode("utf-8", "replace")
+    hits = [l for l in out.splitlines() if l.startswith("WFCHECK_RESULT:")]
+    if not hits:
+        tail = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise OrchError(502, f"wf/check helper failed (rc={r.returncode}): {' | '.join(tail)[:400]}")
+    return json.loads(hits[-1][len("WFCHECK_RESULT:"):])
+
+
+WF_ROOT_DOCS = {
+    "service": "relay-sy :8080 - chat (OpenAI-compatible) + ComfyUI workflow registry",
+    "chat": "POST /v1/chat/completions (also /v1/responses, /v1/messages); GET /v1/status; GET /v1/models",
+    "workflows": {
+        "list": "GET /wf - all registered workflows (params schema, outputs, sha1, docs)",
+        "one": "GET /wf/<name> - full registry record of one workflow",
+        "run": "POST /wf/run {name, params, async} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once",
+        "status": "GET /wf/status/<job_id> - job state, outputs, error, timings",
+        "check": "POST /wf/check {name, params} -> {ok, node_errors, error, sha1} - validation only, nothing is queued or rendered",
+        "register": "POST /wf/register (registry record JSON); POST /wf/unregister {name}",
+        "tools": "GET /v1/tools - workflows as OpenAI function-calling tools",
+    },
+    "images": {
+        "upload": "POST /comfy/upload/image (multipart, field 'image') -> {name: <file>}; pass that filename as a plain string param whose input is a LoadImage",
+        "path_param": "param type 'path': value = server path (absolute, or relative to ComfyUI/) - relay copies the file into ComfyUI/input (max 20 MB) and substitutes the filename; the copy is deleted when the job ends",
+        "b64_param": "param type 'image_b64': value = base64 image (png/jpeg/webp/gif, max 20 MB decoded) - relay writes it into ComfyUI/input and substitutes the generated filename; deleted when the job ends",
+    },
+    "comfy": "POST /comfy/* - passthrough to ComfyUI :8188 (/comfy/prompt, /comfy/upload/image, /comfy/view, ...)",
+    "state": "GET /api/queue, GET /api/orchestrator, GET /api/logs",
+}
 
 
 def apply_params(graph, schema, given):
@@ -1708,6 +1900,7 @@ class WorkflowReg:
                 if rec:
                     out.append({"name": rec.get("name"),
                                 "description": rec.get("description", ""),
+                                "docs": rec.get("docs") or "",
                                 "params": rec.get("params", []),
                                 "outputs": rec.get("outputs", []),
                                 "heavy_task": bool(rec.get("heavy_task")),
@@ -1828,7 +2021,8 @@ def wf_output_urls(files, want_b64):
 def wf_tools():
     """GET /v1/tools: registered wf in OpenAI tools format — agents call
     them via function calling, without reading the documentation."""
-    tmap = {"string": "string", "int": "integer", "float": "number", "bool": "boolean"}
+    tmap = {"string": "string", "int": "integer", "float": "number", "bool": "boolean",
+            "path": "string", "image_b64": "string"}
     tools = []
     for w in WF.list():
         props, required = {}, []
@@ -1996,7 +2190,7 @@ def comfy_recover_after_unresponsive(reason):
 # deterministic waiting -> outputs). Timings are in every response.
 # ---------------------------------------------------------------------------
 
-def run_wf_job(job, graph, want_b64, why, owner=None):
+def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None):
     """Update the job record; returns (outputs|None, err|None, timings)."""
     ok = False
     tk = None
@@ -2049,6 +2243,7 @@ def run_wf_job(job, graph, want_b64, why, owner=None):
         job_update(job["job_id"], state="error", error=e.msg, timings=timings)
         return None, e.msg, timings
     finally:
+        cleanup_image_files(temp_files)
         if tk is not None:
             release(tk, ok=True, rendered=True)
         if not ok:
@@ -2559,6 +2754,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"workflows": WF.list()})
             elif pth.startswith("/wf/status/"):
                 self._wf_status(urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1])
+            elif pth == "/":
+                self._send(200, WF_ROOT_DOCS)
+            elif pth.startswith("/wf/"):
+                self._wf_one(pth[len("/wf/"):])
             elif pth in ("/v1/status", "/relay/stats"):
                 self._send(200, self._status_local())
             elif pth == "/v1/models":
@@ -2629,6 +2828,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._wf_unregister(body)
             elif pth == "/wf/run":
                 self._wf_run(body)
+            elif pth == "/wf/check":
+                self._wf_check(body)
             elif pth == "/v1/load":
                 self._ext_load()
             elif pth == "/v1/unload":
@@ -2736,20 +2937,26 @@ class Handler(BaseHTTPRequestHandler):
         if not wf:
             names = [w["name"] for w in WF.list()]
             raise OrchError(404, f"workflow '{name}' is not registered. Available: {names}")
-        graph = apply_params(wf["workflow"], wf["params"], req.get("params"))
+        tag = f"{int(time.time()) % 100000:05d}{random.randint(0, 9999):04d}"
+        given, img_temps = materialize_image_params(wf["params"], req.get("params"), tag)
+        try:
+            graph = apply_params(wf["workflow"], wf["params"], given)
+        except BaseException:
+            cleanup_image_files(img_temps)
+            raise
         want_b64 = bool(req.get("b64"))
-        job = job_new(name, req.get("params"), wf["outputs"])
+        job = job_new(name, _params_echo(req.get("params"), wf["params"]), wf["outputs"])
         why = f"wf/{name} #{job['job_id']}"
         wf_owner = None
 
         if req.get("async"):
             # long renders (video): job_id right away, status — GET /wf/status/<job_id>
-            threading.Thread(target=run_wf_job, args=(job, graph, want_b64, why, wf_owner),
+            threading.Thread(target=run_wf_job, args=(job, graph, want_b64, why, wf_owner, img_temps),
                              daemon=True, name=f"wf-{job['job_id']}").start()
             self._send(202, {"job_id": job["job_id"], "state": "queued",
                              "status_url": f"/wf/status/{job['job_id']}"})
             return
-        files, err, timings = run_wf_job(job, graph, want_b64, why, wf_owner)
+        files, err, timings = run_wf_job(job, graph, want_b64, why, wf_owner, img_temps)
         if err:
             self._error(502, err)
             return
@@ -2763,6 +2970,38 @@ class Handler(BaseHTTPRequestHandler):
         out = dict(rec)
         out.pop("declared_outputs", None)   # schema declared in GET /wf
         self._send(200, out)
+
+    def _wf_one(self, name):
+        name = urllib.parse.unquote(name).strip().lower()
+        rec = WF.get(name)
+        if not rec:
+            names = [w["name"] for w in WF.list()]
+            raise OrchError(404, f"workflow '{name}' is not registered. Available: {names}")
+        self._send(200, rec)
+
+    def _wf_check(self, body):
+        try:
+            req = json.loads(body or b"{}")
+        except ValueError:
+            raise OrchError(400, "body is not JSON")
+        if not isinstance(req, dict) or not str(req.get("name") or "").strip():
+            raise OrchError(400, "name field required (workflow name — see GET /wf)")
+        name = str(req["name"]).strip().lower()
+        wf = WF.get(name)
+        if not wf:
+            names = [w["name"] for w in WF.list()]
+            raise OrchError(404, f"workflow '{name}' is not registered. Available: {names}")
+        tag = f"check{int(time.time()) % 100000:05d}{random.randint(0, 9999):04d}"
+        given, img_temps = materialize_image_params(wf["params"], req.get("params"), tag)
+        try:
+            graph = apply_params(wf["workflow"], wf["params"], given)
+            result = validate_graph_comfy(graph)
+        finally:
+            cleanup_image_files(img_temps)
+        self._send(200, {"ok": bool(result.get("ok")), "node_errors": result.get("node_errors") or {},
+                         "error": result.get("error"), "sha1": wf["sha1"],
+                         "graph_sha1": wf_canon_hash(graph), "name": name})
+
 
     # --- external /v1/load|/v1/unload (donor: state is mirrored) ---
 
