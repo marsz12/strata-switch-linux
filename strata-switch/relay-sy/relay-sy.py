@@ -180,6 +180,7 @@ ENGINE_SLOTS = max(1, cfg_int("engine_slots", TEXT_CONC))
 # the engine does not switch between KV lanes (handover costs ~40 s on a slow SSD).
 LOAD_WAIT_S = num("load_wait_s", 900)
 UNLOAD_WAIT_S = num("unload_wait_s", 180)
+CHAT_QUIET_S = num("chat_quiet_s", 10)   # quiet gap after the last chat before a heavy (full-unload) render
 FREE_TIMEOUT_S = num("free_timeout_s", 90)
 SETTLE_S = num("settle_after_unload_s", 2)
 RENDER_TIMEOUT_S = num("render_timeout_s", 3600)
@@ -1037,6 +1038,33 @@ COMFY_IDLE_STOP_S = num("comfy_idle_stop_s", 900)
 
 
 
+def _gate_wait_quiet(why):
+    """Heavy (full-unload) renders wait for chat quiet first: no active text
+    tickets, serve idle (in_flight=0), and CHAT_QUIET_S since the last chat
+    activity. Runs in acquire BEFORE the image ticket/engine lock are taken:
+    waiting inside transition_image under the lock would deadlock against a
+    chat arriving during the wait (it increments active_text, then blocks on
+    the lock the gate holds). The render job simply stays queued here."""
+    logged = False
+    while True:
+        with _sched_cv:
+            if ST["draining"]:
+                raise OrchError(503, "drain: request rejected")
+            active_text = ST["active_text"]
+            active_image = ST["active_image"]
+            quiet_left = CHAT_QUIET_S - (time.time() - ST["last_activity"])
+        st = serve_status()
+        in_flight = (st.get("activity") or {}).get("in_flight") if st is not None else None
+        if active_text == 0 and active_image == 0 and quiet_left <= 0 and in_flight in (0, None):
+            return
+        if not logged:
+            decision("to_image", f"waiting for chat quiet before heavy unload "
+                                 f"(active_text={active_text}, in_flight={in_flight}, "
+                                 f"quiet_in={max(0.0, quiet_left):.1f}s) ({why})")
+            logged = True
+        time.sleep(0.5)
+
+
 def acquire(kind, why, meta=None, owner=None):
     with _sched_cv:
         if ST["draining"]:
@@ -1051,6 +1079,11 @@ def acquire(kind, why, meta=None, owner=None):
                 raise OrchError(503, "drain: request rejected")
             ST["active_text"] += 1
     else:
+        _meta = meta or {}
+        _heavy_ovr = _meta.get("heavy_task")
+        _heavy_eff = _heavy_ovr if isinstance(_heavy_ovr, bool) else _wf_heavy(why)
+        if _heavy_eff and _meta.get("wait_quiet", True):
+            _gate_wait_quiet(why)
         with _sched_cv:
             while (ST["active_text"] > 0 or ST["active_image"] > 0) and not ST["draining"]:
                 _sched_cv.wait(0.5)
@@ -1787,9 +1820,9 @@ WF_ROOT_DOCS = {
     "workflows": {
         "list": "GET /wf - all registered workflows (params schema, outputs, sha1, docs)",
         "one": "GET /wf/<name> - full registry record of one workflow",
-        "run": "POST /wf/run {name, params, async, heavy_task} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once; optional heavy_task (bool) overrides the registry heavy_task flag for this run only (true = full engine unload, false = resize path)",
+        "run": "POST /wf/run {name, params, async, heavy_task} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once; optional heavy_task (bool) overrides the registry heavy_task flag for this run only (true = full engine unload, false = resize path); optional wait_quiet (bool, default true): heavy renders wait for chat quiet before unloading (chat_quiet_s), false unloads immediately",
         "status": "GET /wf/status/<job_id> - job state, outputs, error, timings",
-        "batch": "POST /wf/run/batch {name, items:[{params},...], heavy_task?, stop_after?} -> {batch_id}; GET /wf/batch/status/<batch_id> -> {state,total,done,current_index,results[]}; items run sequentially under ONE scheduler transition, an item error does not fail the batch",
+        "batch": "POST /wf/run/batch {name, items:[{params},...], heavy_task?, wait_quiet?, stop_after?} -> {batch_id}; GET /wf/batch/status/<batch_id> -> {state,total,done,current_index,results[]}; items run sequentially under ONE scheduler transition, an item error does not fail the batch",
         "check": "POST /wf/check {name, params} -> {ok, node_errors, error, sha1} - validation only, nothing is queued or rendered",
         "register": "POST /wf/register (registry record JSON); POST /wf/unregister {name}",
         "tools": "GET /v1/tools - workflows as OpenAI function-calling tools",
@@ -2035,7 +2068,7 @@ def _batch_result(bid, idx, **kw):
             rec["results"][idx].update(kw)
 
 
-def run_wf_batch(bid, name, wf, items, want_b64, heavy_override, stop_after):
+def run_wf_batch(bid, name, wf, items, want_b64, heavy_override, stop_after, wait_quiet=None):
     """Batch executor: ONE acquire (one unload/resize transition) for all items,
     executed strictly in order; an item error never fails the batch.
     stop_after (0-based index): finish that item, mark the rest skipped, stop."""
@@ -2052,8 +2085,12 @@ def run_wf_batch(bid, name, wf, items, want_b64, heavy_override, stop_after):
     t_grant = t_enq
     stopped = False
     try:
-        tk = acquire("image", why=why_batch,
-                     meta={"heavy_task": heavy_override} if isinstance(heavy_override, bool) else None)
+        _bmeta = {}
+        if isinstance(heavy_override, bool):
+            _bmeta["heavy_task"] = heavy_override
+        if isinstance(wait_quiet, bool):
+            _bmeta["wait_quiet"] = wait_quiet
+        tk = acquire("image", why=why_batch, meta=_bmeta or None)
         t_grant = time.time()
         trans = tk.meta.get("transition") or {}
         batch_update(bid, timings={"queue_s": round(t_grant - t_enq, 1),
@@ -2360,7 +2397,7 @@ def comfy_recover_after_unresponsive(reason):
 # deterministic waiting -> outputs). Timings are in every response.
 # ---------------------------------------------------------------------------
 
-def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None, heavy_override=None):
+def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None, heavy_override=None, wait_quiet=None):
     """Update the job record; returns (outputs|None, err|None, timings)."""
     ok = False
     tk = None
@@ -2368,8 +2405,12 @@ def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None, heavy_ove
     timings = {}
     verdict = "error"
     try:
-        tk = acquire("image", why=why, owner=owner,
-                     meta={"heavy_task": heavy_override} if isinstance(heavy_override, bool) else None)
+        _acq_meta = {}
+        if isinstance(heavy_override, bool):
+            _acq_meta["heavy_task"] = heavy_override
+        if isinstance(wait_quiet, bool):
+            _acq_meta["wait_quiet"] = wait_quiet
+        tk = acquire("image", why=why, owner=owner, meta=_acq_meta or None)
         t_grant = time.time()
         trans = tk.meta.get("transition") or {}
         timings.update({"queue_s": round(t_grant - t_enq, 1),
@@ -3115,6 +3156,9 @@ class Handler(BaseHTTPRequestHandler):
         heavy_override = req.get("heavy_task")
         if heavy_override is not None and not isinstance(heavy_override, bool):
             raise OrchError(400, "heavy_task: bool expected (true — full engine unload, false — resize path)")
+        wait_quiet = req.get("wait_quiet")
+        if wait_quiet is not None and not isinstance(wait_quiet, bool):
+            raise OrchError(400, "wait_quiet: bool expected (true — wait for chat quiet before a heavy unload)")
         tag = f"{int(time.time()) % 100000:05d}{random.randint(0, 9999):04d}"
         given, img_temps = materialize_image_params(wf["params"], req.get("params"), tag)
         try:
@@ -3130,12 +3174,12 @@ class Handler(BaseHTTPRequestHandler):
         if req.get("async"):
             # long renders (video): job_id right away, status — GET /wf/status/<job_id>
             threading.Thread(target=run_wf_job, args=(job, graph, want_b64, why, wf_owner, img_temps),
-                             kwargs={"heavy_override": heavy_override},
+                             kwargs={"heavy_override": heavy_override, "wait_quiet": wait_quiet},
                              daemon=True, name=f"wf-{job['job_id']}").start()
             self._send(202, {"job_id": job["job_id"], "state": "queued",
                              "status_url": f"/wf/status/{job['job_id']}"})
             return
-        files, err, timings = run_wf_job(job, graph, want_b64, why, wf_owner, img_temps, heavy_override=heavy_override)
+        files, err, timings = run_wf_job(job, graph, want_b64, why, wf_owner, img_temps, heavy_override=heavy_override, wait_quiet=wait_quiet)
         if err:
             self._error(502, err)
             return
@@ -3212,10 +3256,13 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(stop_after, bool) or not isinstance(stop_after, int) \
                     or not (0 <= stop_after < len(params_list)):
                 raise OrchError(400, "stop_after: int index within items (0-based, that item still runs)")
+        wait_quiet = req.get("wait_quiet")
+        if wait_quiet is not None and not isinstance(wait_quiet, bool):
+            raise OrchError(400, "wait_quiet: bool expected")
         want_b64 = bool(req.get("b64"))
         bid = batch_new(name, len(params_list))
         threading.Thread(target=run_wf_batch,
-                         args=(bid, name, wf, params_list, want_b64, heavy_override, stop_after),
+                         args=(bid, name, wf, params_list, want_b64, heavy_override, stop_after, wait_quiet),
                          daemon=True, name=f"wf-batch-{bid}").start()
         self._send(202, {"batch_id": bid, "state": "queued", "total": len(params_list),
                          "status_url": f"/wf/batch/status/{bid}"})
