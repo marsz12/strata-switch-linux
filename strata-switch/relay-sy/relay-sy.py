@@ -1024,6 +1024,7 @@ ST = {
     "policy": "keep",                # KV policy of the current lane (keep/sub/drop/compress)
     "comfy_holding": False,          # comfy holds weights in VRAM (after a render)
     "vram_shrunk": False,            # #533: expert cache shrunk for comfy, engine not unloaded
+    "image_parallel": False,        # current image ticket took the resize branch: chat runs in parallel
     "loading": False,
     "comfy_health_gate": 0,          # after a comfy restart: how many /system_stats-ok before a job
     "last_activity": time.time(),
@@ -1072,7 +1073,7 @@ def acquire(kind, why, meta=None, owner=None):
     if kind == "text":
         _engine_gate.acquire()
         with _sched_cv:
-            while ST["active_image"] > 0 and not ST["draining"]:
+            while ST["active_image"] > 0 and not ST.get("image_parallel") and not ST["draining"]:
                 _sched_cv.wait(0.5)
             if ST["draining"]:
                 _engine_gate.release()
@@ -1084,8 +1085,18 @@ def acquire(kind, why, meta=None, owner=None):
         _heavy_eff = _heavy_ovr if isinstance(_heavy_ovr, bool) else _wf_heavy(why)
         if _heavy_eff and _meta.get("wait_quiet", True):
             _gate_wait_quiet(why)
+        # Resize-intended (not heavy): do not drain active chats first IF the shrink is
+        # predictable (engine loaded, RAM above the shrink floor — the same preconditions
+        # shrink_vram_for_comfy enforces; a failed shrink would fall back to full unload
+        # and must never catch an active chat). One render at a time either way.
+        _parallel_ok = False
+        if not _heavy_eff:
+            _st0 = serve_status()
+            _avail0 = mem_avail_gb()
+            _parallel_ok = bool(_st0 and _st0.get("loaded")) and \
+                (bool(ST.get("vram_shrunk")) or _avail0 is None or _avail0 >= SHRINK_MIN_AVAIL_GB)
         with _sched_cv:
-            while (ST["active_text"] > 0 or ST["active_image"] > 0) and not ST["draining"]:
+            while (ST["active_image"] > 0 or (ST["active_text"] > 0 and not _parallel_ok)) and not ST["draining"]:
                 _sched_cv.wait(0.5)
             if ST["draining"]:
                 raise OrchError(503, "drain: request rejected")
@@ -1097,6 +1108,10 @@ def acquire(kind, why, meta=None, owner=None):
                 transition_text(why)
             else:
                 t.meta["transition"] = transition_image(why, heavy_override=(meta or {}).get("heavy_task"))
+                if t.meta["transition"].get("vram_shrunk"):
+                    # resize branch actually taken (engine+KV intact): chat may run in parallel
+                    ST["image_parallel"] = True
+                    t.meta["parallel"] = True
     except OrchError:
         release(t, ok=False)
         raise
@@ -1118,6 +1133,8 @@ def release(t, ok=True, rendered=False):
             _engine_gate.release()
         else:
             ST["active_image"] = max(0, ST["active_image"] - 1)
+            if ST["active_image"] == 0:
+                ST["image_parallel"] = False
             if ok and rendered:
                 ST["comfy_holding"] = True
                 ST["owner"] = "image"
@@ -1156,6 +1173,13 @@ def transition_text(why):
         else:
             raise RuntimeError("waiting for the in-progress engine load exceeded 900 s")
     if engine_loaded:
+        if ST.get("image_parallel"):
+            # resize render in flight (engine stays shrunk): do not restore VRAM,
+            # do not free comfy, do not postpone — chat runs in parallel
+            # (experts partly in RAM: slower decode, but no 503/retry)
+            ST["owner"] = "text"
+            ST["last_activity"] = time.time()
+            return
         restore_vram_after_comfy(why)   # #533: expert cache back, if the render shrank it
         # engine already holds VRAM — the VRAM_NEED bar is unreachable, do not stop comfy;
         # but a parallel render is not allowed (the "one heavy" invariant)
@@ -1820,9 +1844,9 @@ WF_ROOT_DOCS = {
     "workflows": {
         "list": "GET /wf - all registered workflows (params schema, outputs, sha1, docs)",
         "one": "GET /wf/<name> - full registry record of one workflow",
-        "run": "POST /wf/run {name, params, async, heavy_task} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once; optional heavy_task (bool) overrides the registry heavy_task flag for this run only (true = full engine unload, false = resize path); optional wait_quiet (bool, default true): heavy renders wait for chat quiet before unloading (chat_quiet_s), false unloads immediately",
+        "run": "POST /wf/run {name, params, async, heavy_task} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once; optional heavy_task (bool) overrides the registry heavy_task flag for this run only (true = full engine unload, false = resize path); optional wait_quiet (bool, default true): heavy renders wait for chat quiet before unloading (chat_quiet_s), false unloads immediately; heavy_task:false (resize) renders run in parallel with chat",
         "status": "GET /wf/status/<job_id> - job state, outputs, error, timings",
-        "batch": "POST /wf/run/batch {name, items:[{params},...], heavy_task?, wait_quiet?, stop_after?} -> {batch_id}; GET /wf/batch/status/<batch_id> -> {state,total,done,current_index,results[]}; items run sequentially under ONE scheduler transition, an item error does not fail the batch",
+        "batch": "POST /wf/run/batch {name, items:[{params},...], heavy_task?, wait_quiet?, stop_after?} -> {batch_id}; GET /wf/batch/status/<batch_id> -> {state,total,done,current_index,results[]}; items run sequentially under ONE scheduler transition, an item error does not fail the batch; resize (heavy_task:false) batches also run in parallel with chat",
         "check": "POST /wf/check {name, params} -> {ok, node_errors, error, sha1} - validation only, nothing is queued or rendered",
         "register": "POST /wf/register (registry record JSON); POST /wf/unregister {name}",
         "tools": "GET /v1/tools - workflows as OpenAI function-calling tools",
@@ -2812,7 +2836,7 @@ def orchestrator_snapshot():
               "hold_left": round(max(0.0, ST.get("hold_until", 0.0) - now), 1),
               "quiet_for": round(now - ST["last_activity"], 1),
               "uptime_s": round(now - ST["started"]),
-              "oneshot": _os, "model": (_REAL_MODEL[0] or ""), "batch": batch_current()}
+              "oneshot": _os, "model": (_REAL_MODEL[0] or ""), "batch": batch_current(), "image_parallel": bool(ST.get("image_parallel"))}
     with _kvev_lock:
         evs = list(_kvev)[-40:]
     with DEC_LOCK:
