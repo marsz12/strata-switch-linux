@@ -1085,16 +1085,13 @@ def acquire(kind, why, meta=None, owner=None):
         _heavy_eff = _heavy_ovr if isinstance(_heavy_ovr, bool) else _wf_heavy(why)
         if _heavy_eff and _meta.get("wait_quiet", True):
             _gate_wait_quiet(why)
-        # Resize-intended (not heavy): do not drain active chats first IF the shrink is
-        # predictable (engine loaded, RAM above the shrink floor — the same preconditions
-        # shrink_vram_for_comfy enforces; a failed shrink would fall back to full unload
-        # and must never catch an active chat). One render at a time either way.
-        _parallel_ok = False
-        if not _heavy_eff:
-            _st0 = serve_status()
-            _avail0 = mem_avail_gb()
-            _parallel_ok = bool(_st0 and _st0.get("loaded")) and \
-                (bool(ST.get("vram_shrunk")) or _avail0 is None or _avail0 >= SHRINK_MIN_AVAIL_GB)
+        # Resize-intended (not heavy): never drain active chats first — chat and
+        # render run in parallel (one render at a time either way). ComfyUI offloads
+        # its models when VRAM is scarce, so neither a RAM floor nor a loaded-engine
+        # precondition gates the parallel path. If the shrink falls back to a full
+        # unload, serve serializes the unload after the in-flight generation — the
+        # active chat ticket holds no engine lock while generating, so nothing fights.
+        _parallel_ok = not _heavy_eff
         with _sched_cv:
             while (ST["active_image"] > 0 or (ST["active_text"] > 0 and not _parallel_ok)) and not ST["draining"]:
                 _sched_cv.wait(0.5)
@@ -1112,6 +1109,7 @@ def acquire(kind, why, meta=None, owner=None):
                     # resize branch actually taken (engine+KV intact): chat may run in parallel
                     ST["image_parallel"] = True
                     t.meta["parallel"] = True
+                    decision("to_image", f"image_parallel=1: chat runs in parallel with this resize render ({why})")
     except OrchError:
         release(t, ok=False)
         raise
