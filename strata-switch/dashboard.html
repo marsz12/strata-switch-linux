@@ -419,7 +419,9 @@ async function renderRelayPills(){
     pill(ep,os.active?'info':'','\u043e\u0434\u043d\u043e\u0440\u0430\u0437\u043e\u0432\u044b\u0439: '+t);
     ep.style.display='';
   }else ep.style.display='none';
-  if(st.active_image)      pill($('p-silence'),'purp','render #'+String(st.active_image).slice(-6)+' running');
+  const bt=st.batch;
+  if(st.active_image&&bt&&(bt.state==='running'||bt.state==='queued')) pill($('p-silence'),'purp','render '+Math.min((bt.current_index||0)+1,bt.total)+'/'+bt.total+' running');
+  else if(st.active_image) pill($('p-silence'),'purp','render #'+String(st.active_image).slice(-6)+' running');
   else if(st.active_text&&st.oneshot&&st.oneshot.active) pill($('p-silence'),'info','one-shot '+(st.oneshot.kind||'drop')+' '+(st.oneshot.owner||'')+' · '+Math.round(st.active_text)+' s');
   else if(st.active_text)  pill($('p-silence'),'info',(st.agent_owner||st.model||'auto')+' · '+Math.round(st.active_text)+' s');
   else if(st.loading)      pill($('p-silence'),'info','engine loading');

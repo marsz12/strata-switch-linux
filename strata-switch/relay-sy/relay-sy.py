@@ -1063,7 +1063,7 @@ def acquire(kind, why, meta=None, owner=None):
             if kind == "text":
                 transition_text(why)
             else:
-                t.meta["transition"] = transition_image(why)
+                t.meta["transition"] = transition_image(why, heavy_override=(meta or {}).get("heavy_task"))
     except OrchError:
         release(t, ok=False)
         raise
@@ -1245,7 +1245,7 @@ def _wf_is_video(why):
     return any((o or {}).get("kind") == "video" for o in (rec.get("outputs") or []))
 
 
-def transition_image(why):
+def transition_image(why, heavy_override=None):
     """Ownership -> render: park KV, unload the engine, WAIT for the VRAM drop,
     comfy brought up via the supervisor. Returns arbitration timings (v0.2.0):
     unload_llm_s — engine unload+VRAM, load_model_s — comfy bring-up/health-gate."""
@@ -1256,7 +1256,7 @@ def transition_image(why):
     # RAM cannot handle offload (or forced) — unload the engine entirely
     # deterministically: video either unloads the engine fully (cache lost),
     # or (comfy_video_unload=false) lives next to the engine on ~6 GiB of VRAM
-    heavy = _wf_heavy(why)
+    heavy = heavy_override if isinstance(heavy_override, bool) else _wf_heavy(why)
     video_drop = heavy  # heavy_task graph: full unload (video and heavy images)
     if st is not None and st.get("loaded"):
         if video_drop:
@@ -1787,8 +1787,9 @@ WF_ROOT_DOCS = {
     "workflows": {
         "list": "GET /wf - all registered workflows (params schema, outputs, sha1, docs)",
         "one": "GET /wf/<name> - full registry record of one workflow",
-        "run": "POST /wf/run {name, params, async} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once",
+        "run": "POST /wf/run {name, params, async, heavy_task} - without async it waits for the render and returns outputs; with async:true it returns {job_id} at once; optional heavy_task (bool) overrides the registry heavy_task flag for this run only (true = full engine unload, false = resize path)",
         "status": "GET /wf/status/<job_id> - job state, outputs, error, timings",
+        "batch": "POST /wf/run/batch {name, items:[{params},...], heavy_task?, stop_after?} -> {batch_id}; GET /wf/batch/status/<batch_id> -> {state,total,done,current_index,results[]}; items run sequentially under ONE scheduler transition, an item error does not fail the batch",
         "check": "POST /wf/check {name, params} -> {ok, node_errors, error, sha1} - validation only, nothing is queued or rendered",
         "register": "POST /wf/register (registry record JSON); POST /wf/unregister {name}",
         "tools": "GET /v1/tools - workflows as OpenAI function-calling tools",
@@ -1978,6 +1979,175 @@ def job_update(jid, **kw):
 def job_get(jid):
     with _JOBS_LOCK:
         return _JOBS.get(jid)
+
+
+# --- batch jobs: /wf/run/batch — n items of one wf under ONE scheduler transition ---
+
+_BATCHES_LOCK = threading.RLock()
+_BATCHES = {}
+_BATCH_SEQ = [0]
+
+
+def batch_new(name, total):
+    with _BATCHES_LOCK:
+        _BATCH_SEQ[0] += 1
+        bid = f"wf-batch-{_BATCH_SEQ[0]:06d}-{random.randint(0, 9999):04d}"
+        _BATCHES[bid] = {"batch_id": bid, "name": name, "state": "queued", "total": total,
+                         "done": 0, "current_index": 0, "created": round(time.time(), 1),
+                         "error": None, "timings": {},
+                         "results": [{"job_id": None, "state": "queued", "outputs": [], "error": None}
+                                     for _ in range(total)]}
+        while len(_BATCHES) > 200:
+            old = min(_BATCHES, key=lambda k: _BATCHES[k]["created"])
+            if _BATCHES[old]["state"] in ("queued", "running"):
+                break
+            del _BATCHES[old]
+        return bid
+
+
+def batch_update(bid, **kw):
+    with _BATCHES_LOCK:
+        rec = _BATCHES.get(bid)
+        if rec:
+            rec.update(kw)
+        return rec
+
+
+def batch_get(bid):
+    with _BATCHES_LOCK:
+        return _BATCHES.get(bid)
+
+
+def batch_current():
+    """The queued/running batch for the dashboard snapshot (or None)."""
+    with _BATCHES_LOCK:
+        for rec in sorted(_BATCHES.values(), key=lambda r: r["created"], reverse=True):
+            if rec["state"] in ("queued", "running"):
+                return {"batch_id": rec["batch_id"], "name": rec["name"], "state": rec["state"],
+                        "total": rec["total"], "done": rec["done"], "current_index": rec["current_index"]}
+    return None
+
+
+def _batch_result(bid, idx, **kw):
+    with _BATCHES_LOCK:
+        rec = _BATCHES.get(bid)
+        if rec and 0 <= idx < len(rec["results"]):
+            rec["results"][idx].update(kw)
+
+
+def run_wf_batch(bid, name, wf, items, want_b64, heavy_override, stop_after):
+    """Batch executor: ONE acquire (one unload/resize transition) for all items,
+    executed strictly in order; an item error never fails the batch.
+    stop_after (0-based index): finish that item, mark the rest skipped, stop."""
+    why_batch = f"wf/{name} #batch {bid}"
+    schema = wf["params"]
+    declared = wf["outputs"]
+    batch_update(bid, state="running")
+    decision("wf_batch_start", f"{why_batch}: {len(items)} items, heavy_override={heavy_override}")
+    notify("wf_batch_start", batch_id=bid, wf=name, total=len(items))
+    tk = None
+    ok_any = False
+    t_enq = time.time()
+    trans = {}
+    t_grant = t_enq
+    stopped = False
+    try:
+        tk = acquire("image", why=why_batch,
+                     meta={"heavy_task": heavy_override} if isinstance(heavy_override, bool) else None)
+        t_grant = time.time()
+        trans = tk.meta.get("transition") or {}
+        batch_update(bid, timings={"queue_s": round(t_grant - t_enq, 1),
+                                   "unload_llm_s": trans.get("unload_llm_s") or 0.0,
+                                   "load_model_s": trans.get("load_model_s") or 0.0})
+        for idx, item_params in enumerate(items):
+            job = job_new(name, _params_echo(item_params, schema), declared)
+            why_i = f"wf/{name} #{job['job_id']}"
+            batch_update(bid, current_index=idx)
+            _batch_result(bid, idx, job_id=job["job_id"], state="running")
+            t_i0 = time.time()
+            timings_i = {"queue_s": round(t_grant - t_enq, 1) if idx == 0 else 0.0,
+                         "unload_llm_s": (trans.get("unload_llm_s") or 0.0) if idx == 0 else 0.0,
+                         "load_model_s": (trans.get("load_model_s") or 0.0) if idx == 0 else 0.0}
+            temps = []
+            try:
+                tag = f"{int(time.time()) % 100000:05d}{random.randint(0, 9999):04d}"
+                given, temps = materialize_image_params(schema, item_params, tag)
+                graph = apply_params(wf["workflow"], schema, given)
+                fp0 = comfy_fingerprint()
+                if fp0 is None:
+                    raise OrchError(502, "comfy not responding before the prompt (/system_stats)")
+                pid, err = comfy_prompt(graph)
+                if err:
+                    raise OrchError(502, f"comfy did not accept the graph: {err}")
+                job_update(job["job_id"], prompt_id=pid, state="running")
+                decision("render_start", f"{why_i} → prompt {pid} (batch {idx + 1}/{len(items)})")
+                notify("render_start", job_id=job["job_id"], wf=name, prompt_id=pid, batch_id=bid)
+                verdict, payload = comfy_outputs_v2(pid, RENDER_TIMEOUT_S, fp0)
+                timings_i["render_s"] = round(time.time() - t_i0, 1)
+                timings_i["total_s"] = round(time.time() - t_i0, 1)
+                if verdict == "ok":
+                    files = wf_output_urls(collect_outputs(payload, declared), want_b64)
+                    job_update(job["job_id"], state="done", outputs=files, timings=timings_i)
+                    _batch_result(bid, idx, state="done", outputs=files, error=None)
+                    ok_any = True
+                else:
+                    if verdict == "timeout":
+                        comfy_interrupt()
+                    elif verdict == "crash":
+                        comfy_recover_after_crash(payload)
+                    elif verdict == "unresponsive":
+                        comfy_recover_after_unresponsive(payload)
+                    msg = f"{verdict}: {payload}"
+                    job_update(job["job_id"], state="error", error=msg, timings=timings_i)
+                    _batch_result(bid, idx, state="error", error=msg)
+            except OrchError as e:
+                timings_i["total_s"] = round(time.time() - t_i0, 1)
+                job_update(job["job_id"], state="error", error=e.msg, timings=timings_i)
+                _batch_result(bid, idx, state="error", error=e.msg)
+            except Exception as e:
+                msg = f"{e.__class__.__name__}: {e}"
+                timings_i["total_s"] = round(time.time() - t_i0, 1)
+                job_update(job["job_id"], state="error", error=msg, timings=timings_i)
+                _batch_result(bid, idx, state="error", error=msg)
+            finally:
+                cleanup_image_files(temps)
+            with _BATCHES_LOCK:
+                rec = _BATCHES.get(bid)
+                done_n = sum(1 for r in (rec["results"] if rec else []) if r["state"] in ("done", "error"))
+            batch_update(bid, done=done_n)
+            if stop_after is not None and idx >= stop_after and idx < len(items) - 1:
+                with _BATCHES_LOCK:
+                    rec = _BATCHES.get(bid)
+                    if rec:
+                        for r in rec["results"][idx + 1:]:
+                            if r["state"] == "queued":
+                                r["state"] = "skipped"
+                stopped = True
+                break
+        with _BATCHES_LOCK:
+            done_n = ( _BATCHES.get(bid) or {}).get("done", 0)
+        batch_update(bid, state="stopped" if stopped else "done", current_index=len(items),
+                     timings={"queue_s": round(t_grant - t_enq, 1),
+                              "unload_llm_s": trans.get("unload_llm_s") or 0.0,
+                              "load_model_s": trans.get("load_model_s") or 0.0,
+                              "total_s": round(time.time() - t_enq, 1)})
+        decision("wf_batch_stopped" if stopped else "wf_batch_done",
+                 f"{why_batch}: done={done_n}/{len(items)}")
+        notify("wf_batch_done", batch_id=bid, wf=name, stopped=stopped, done=done_n)
+    except OrchError as e:
+        batch_update(bid, state="error", error=e.msg, current_index=len(items))
+        decision("wf_batch_error", f"{why_batch}: {e.msg}")
+        notify("wf_batch_error", batch_id=bid, wf=name, error=e.msg[:300])
+    except Exception as e:
+        msg = f"{e.__class__.__name__}: {e}"
+        batch_update(bid, state="error", error=msg, current_index=len(items))
+        LOG.add(f"wf batch {bid} failed: {e!r}")
+        notify("wf_batch_error", batch_id=bid, wf=name, error=msg[:300])
+    finally:
+        if tk is not None:
+            release(tk, ok=True, rendered=True)
+            if not ok_any:
+                async_restore_engine(f"{why_batch}: batch produced no output")
 
 
 def collect_outputs(entry, declared):
@@ -2190,7 +2360,7 @@ def comfy_recover_after_unresponsive(reason):
 # deterministic waiting -> outputs). Timings are in every response.
 # ---------------------------------------------------------------------------
 
-def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None):
+def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None, heavy_override=None):
     """Update the job record; returns (outputs|None, err|None, timings)."""
     ok = False
     tk = None
@@ -2198,7 +2368,8 @@ def run_wf_job(job, graph, want_b64, why, owner=None, temp_files=None):
     timings = {}
     verdict = "error"
     try:
-        tk = acquire("image", why=why, owner=owner)
+        tk = acquire("image", why=why, owner=owner,
+                     meta={"heavy_task": heavy_override} if isinstance(heavy_override, bool) else None)
         t_grant = time.time()
         trans = tk.meta.get("transition") or {}
         timings.update({"queue_s": round(t_grant - t_enq, 1),
@@ -2600,7 +2771,7 @@ def orchestrator_snapshot():
               "hold_left": round(max(0.0, ST.get("hold_until", 0.0) - now), 1),
               "quiet_for": round(now - ST["last_activity"], 1),
               "uptime_s": round(now - ST["started"]),
-              "oneshot": _os, "model": (_REAL_MODEL[0] or "")}
+              "oneshot": _os, "model": (_REAL_MODEL[0] or ""), "batch": batch_current()}
     with _kvev_lock:
         evs = list(_kvev)[-40:]
     with DEC_LOCK:
@@ -2754,6 +2925,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"workflows": WF.list()})
             elif pth.startswith("/wf/status/"):
                 self._wf_status(urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1])
+            elif pth.startswith("/wf/batch/status/"):
+                self._wf_batch_status(pth.rsplit("/", 1)[-1])
             elif pth == "/":
                 self._send(200, WF_ROOT_DOCS)
             elif pth.startswith("/wf/"):
@@ -2830,6 +3003,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._wf_run(body)
             elif pth == "/wf/check":
                 self._wf_check(body)
+            elif pth == "/wf/run/batch":
+                self._wf_run_batch(body)
             elif pth == "/v1/load":
                 self._ext_load()
             elif pth == "/v1/unload":
@@ -2937,6 +3112,9 @@ class Handler(BaseHTTPRequestHandler):
         if not wf:
             names = [w["name"] for w in WF.list()]
             raise OrchError(404, f"workflow '{name}' is not registered. Available: {names}")
+        heavy_override = req.get("heavy_task")
+        if heavy_override is not None and not isinstance(heavy_override, bool):
+            raise OrchError(400, "heavy_task: bool expected (true — full engine unload, false — resize path)")
         tag = f"{int(time.time()) % 100000:05d}{random.randint(0, 9999):04d}"
         given, img_temps = materialize_image_params(wf["params"], req.get("params"), tag)
         try:
@@ -2952,11 +3130,12 @@ class Handler(BaseHTTPRequestHandler):
         if req.get("async"):
             # long renders (video): job_id right away, status — GET /wf/status/<job_id>
             threading.Thread(target=run_wf_job, args=(job, graph, want_b64, why, wf_owner, img_temps),
+                             kwargs={"heavy_override": heavy_override},
                              daemon=True, name=f"wf-{job['job_id']}").start()
             self._send(202, {"job_id": job["job_id"], "state": "queued",
                              "status_url": f"/wf/status/{job['job_id']}"})
             return
-        files, err, timings = run_wf_job(job, graph, want_b64, why, wf_owner, img_temps)
+        files, err, timings = run_wf_job(job, graph, want_b64, why, wf_owner, img_temps, heavy_override=heavy_override)
         if err:
             self._error(502, err)
             return
@@ -3002,6 +3181,50 @@ class Handler(BaseHTTPRequestHandler):
                          "error": result.get("error"), "sha1": wf["sha1"],
                          "graph_sha1": wf_canon_hash(graph), "name": name})
 
+    def _wf_run_batch(self, body):
+        try:
+            req = json.loads(body or b"{}")
+        except ValueError:
+            raise OrchError(400, "body is not JSON")
+        if not isinstance(req, dict) or not str(req.get("name") or "").strip():
+            raise OrchError(400, "name field required (workflow name — see GET /wf)")
+        name = str(req["name"]).strip().lower()
+        wf = WF.get(name)
+        if not wf:
+            names = [w["name"] for w in WF.list()]
+            raise OrchError(404, f"workflow '{name}' is not registered. Available: {names}")
+        items = req.get("items")
+        if not isinstance(items, list) or not items or len(items) > 100:
+            raise OrchError(400, "items: non-empty array of {params: {...}} (max 100)")
+        params_list = []
+        for it in items:
+            if not isinstance(it, dict):
+                raise OrchError(400, "items[]: element must be an object {params: {...}}")
+            prm = it.get("params") or {}
+            if not isinstance(prm, dict):
+                raise OrchError(400, "items[].params: must be an object")
+            params_list.append(prm)
+        heavy_override = req.get("heavy_task")
+        if heavy_override is not None and not isinstance(heavy_override, bool):
+            raise OrchError(400, "heavy_task: bool expected")
+        stop_after = req.get("stop_after")
+        if stop_after is not None:
+            if isinstance(stop_after, bool) or not isinstance(stop_after, int) \
+                    or not (0 <= stop_after < len(params_list)):
+                raise OrchError(400, "stop_after: int index within items (0-based, that item still runs)")
+        want_b64 = bool(req.get("b64"))
+        bid = batch_new(name, len(params_list))
+        threading.Thread(target=run_wf_batch,
+                         args=(bid, name, wf, params_list, want_b64, heavy_override, stop_after),
+                         daemon=True, name=f"wf-batch-{bid}").start()
+        self._send(202, {"batch_id": bid, "state": "queued", "total": len(params_list),
+                         "status_url": f"/wf/batch/status/{bid}"})
+
+    def _wf_batch_status(self, bid):
+        rec = batch_get(bid)
+        if not rec:
+            raise OrchError(404, f"batch {bid} not found")
+        self._send(200, dict(rec))
 
     # --- external /v1/load|/v1/unload (donor: state is mirrored) ---
 
